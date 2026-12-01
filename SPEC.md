@@ -1,0 +1,128 @@
+# Specification: Production-Ready Baresip VoIP System with Native Rust Dialer
+
+## 1. Project Overview
+
+Two components:
+- **Server**: Baresip (C) extensions — password-protected TCP control + authenticated/encrypted UDP audio.
+- **Client**: `comeback-phone` — native Rust desktop app (eframe/egui + wgpu).
+
+Baresip remains the SIP User Agent. Rust client handles remote control + audio transport.
+
+## 2. Mandatory Architecture Decisions (FINAL)
+
+| Area | Decision |
+|---|---|
+| Simultaneous clients | Exactly one authenticated client initially |
+| Network access | VPN only |
+| Alternative transport security | TLS for TCP if no VPN |
+| UDP audio security | Authenticated encryption with per-session keys |
+| Audio codec | G.711 A-law (PCMA) |
+| Sample rate | 8,000 Hz |
+| Channels | Mono |
+| Frame duration | 20 ms |
+| Audio payload | 160 samples / 160 bytes per packet |
+| Audio transport | Dedicated UDP port, separate from Baresip RTP range |
+| Password storage | Native OS credential store (client); restricted file (server) |
+| Control loss | Preserve SIP call during configurable grace period |
+| Reconnection | Automatic TCP reauth + new audio session |
+
+## 3. Control Protocol (TCP)
+
+- Transport: TCP, netstring-framed JSON.
+- Netstring format: `<length>:<json>,`
+- First message after connect MUST be `auth`.
+- Auth message: `{"command":"auth","params":"<password>","token":"<id>"}`
+- Response: `{"response":true,"ok":bool,"data":"...","token":"..."}`
+- No commands/events before auth.
+- Invalid creds → connection closed.
+- Config: `ctrl_tcp_listen` (default 0.0.0.0:4444), `ctrl_tcp_pass`.
+- Commands: dial, answer, hangup, hold, resume, get_status, get_audio_session, auth.
+- Events: call incoming/outgoing/connected/ended/on_hold, audio_session.
+
+## 4. Audio Session Negotiation
+
+After TCP auth, client sends `get_audio_session`. Server responds with:
+```
+{"response":true,"ok":true,
+ "session_id":"<32 hex chars>",
+ "session_key_tx":"<64 hex chars>",   // client's TX key
+ "session_key_rx":"<64 hex chars>",   // client's RX key
+ "udp_port":<port>}
+```
+Server stores tx/rx keys; client uses tx_key for outgoing, rx_key for incoming.
+
+## 5. UDP Audio Packet Format
+
+```
+[version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext:160][tag:16]
+```
+- Total: 209 bytes.
+- Nonce: seq (8 bytes BE) + 4 zero bytes.
+- AAD: header (version+sid+seq+timestamp) = 33 bytes.
+- Algorithm: ChaCha20-Poly1305 (IETF).
+- Replay window: 128 packets.
+
+## 6. Audio Format
+
+| Param | Value |
+|---|---|
+| Codec | G.711 A-law (PCMA) |
+| Sample rate | 8,000 Hz |
+| Channels | Mono |
+| Frame | 20 ms / 160 samples / 160 bytes |
+| Packet rate | 50 pps |
+| Bandwidth (payload) | 64 kbps |
+
+## 7. Server Modules
+
+- `ctrl_tcp`: auth gate, session, events.
+- `netaudio`: UDP listener on dedicated port, session keys, PCMA conversion, AEAD.
+
+Config:
+```
+ctrl_tcp_listen 0.0.0.0:4444
+ctrl_tcp_pass   <password>
+netaudio_listen 0.0.0.0
+netaudio_port   5000
+netaudio_session_grace_sec 30
+```
+
+## 8. Rust Client
+
+- Cargo project `comeback-phone`.
+- GUI: eframe/egui + wgpu.
+- Audio: cpal, rubato, pure Rust PCMA, ringbuf.
+- Network: tokio TCP+UDP, reconnection with backoff+jitter.
+- Config: serde+toml, directories, keyring.
+- Crypto: chacha20poly1305.
+
+Modules: main, app, ui, audio, audio_devices, resampler, codec, network, control, protocol, crypto, config, state.
+
+## 9. Headless Testability
+
+Core logic exposed via library crate; integration tests in `tests/integration_headless.rs` run without display/audio.
+
+## 10. Build
+
+Client:
+```
+cd comeback-phone
+cargo build --release
+cargo test
+cargo test --test integration_headless
+```
+
+Server: build Baresip with ctrl_tcp + netaudio modules; install libsodium; configure; restart.
+
+## 11. Firewall
+
+- TCP 4444 (control) — VPN only.
+- UDP 5000 (audio) — VPN only.
+- Preserve existing Docker chains.
+
+## 12. Maturity Status
+
+- Rust client: compiled + unit-tested + headless integration-tested on Linux.
+- C server: compiled + integration-tested (auth/session) on Linux; audio round-trip not tested.
+- Cross-platform (Windows/macOS): not built.
+- Embedded hardware: not tested.
