@@ -1,0 +1,9 @@
+# Rust build artifacts
+target/
+
+# core dumps
+core
+core.*
+
+# editor/OS
+.DS_Store

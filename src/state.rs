@@ -1,0 +1,79 @@
+//! Shared application state.
+
+use crate::config::AppConfig;
+use crate::crypto::SessionKeys;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+    AuthFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallStatus {
+    Ready,
+    Outgoing,
+    Incoming(String),
+    Connecting,
+    Connected,
+    OnHold,
+    Ended,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub session_id: [u8; 16],
+    pub keys: SessionKeys,
+    pub server_udp_port: u16,
+    pub server_host: String,
+}
+
+pub struct AppState {
+    pub config: AppConfig,
+    pub password: String,
+    pub conn_status: ConnStatus,
+    pub call_status: CallStatus,
+    pub number_input: String,
+    pub mute: Arc<AtomicBool>,
+    pub mic_level: f32,
+    pub spk_level: f32,
+    pub call_start: Option<Instant>,
+    pub incoming_caller: Option<String>,
+    pub session: Option<SessionInfo>,
+    pub logs: Vec<String>,
+    pub audio_running: bool,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig) -> Self {
+        let password = crate::config::load_password().unwrap_or_default();
+        Self {
+            config,
+            password,
+            conn_status: ConnStatus::Disconnected,
+            call_status: CallStatus::Ready,
+            number_input: String::new(),
+            mute: Arc::new(AtomicBool::new(false)),
+            mic_level: 0.0,
+            spk_level: 0.0,
+            call_start: None,
+            incoming_caller: None,
+            session: None,
+            logs: Vec::new(),
+            audio_running: false,
+        }
+    }
+
+    pub fn log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 200 {
+            self.logs.drain(0..50);
+        }
+    }
+}

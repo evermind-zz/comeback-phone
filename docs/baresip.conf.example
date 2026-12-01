@@ -1,0 +1,8 @@
+# Baresip configuration snippet
+ctrl_tcp_listen 0.0.0.0:4444
+ctrl_tcp_pass REPLACE_WITH_STRONG_PASSWORD
+netaudio_listen 0.0.0.0
+netaudio_port 5000
+netaudio_session_grace_sec 30
+
+# Ensure netaudio_port is outside rtp port range, e.g. rtp ports 10000-20000
