@@ -1,0 +1,44 @@
+# Baresip configuration for FRITZ!Box as SIP provider + netaudio transport
+# Adjust credentials/paths to your device.
+
+# --- Module loading ---
+module_path   /usr/lib/baresip/modules
+module        stdio.so
+module        g711.so
+module        ctrl_tcp.so
+module        netaudio.so
+module        stun.so
+module        ice.so
+module        uuid.so
+module        account.so
+
+# --- Audio (netaudio replaces local sound card) ---
+audio_player    netaudio
+audio_source    netaudio
+audio_alert     none
+
+# --- Control (TCP) ---
+ctrl_tcp_listen 0.0.0.0:4444
+ctrl_tcp_pass   REPLACE_WITH_STRONG_PASSWORD
+
+# --- netaudio (UDP audio to the Rust dialer) ---
+# Must be outside the Baresip RTP port range (e.g. 10000-20000)
+netaudio_listen 0.0.0.0
+netaudio_port   5000
+netaudio_session_grace_sec 30
+
+# --- SIP / FRITZ!Box ---
+# Register to the FRITZ!Box (internal SIP server).
+# Create a telephony device in FRITZ!Box (Telephony -> Telephony Devices)
+# and use the displayed username/password/extension.
+sip_transports  udp
+
+# Account: sip:user@fritz.box;auth_user=user;auth_pass=pass;outbound=...
+# Example internal extension 620:
+#<sip:620@fritz.box>;auth_user=620;auth_pass=YOUR_FRITZBOX_PASSWORD;regint=3600
+
+# --- RTP (keep separate from netaudio port) ---
+rtp_ports  10000 20000
+
+# --- Logging ---
+log_level  info
