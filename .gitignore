@@ -7,3 +7,4 @@ core.*
 
 # editor/OS
 .DS_Store
+*.wav
