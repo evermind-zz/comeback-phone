@@ -76,4 +76,44 @@ impl AppState {
             self.logs.drain(0..50);
         }
     }
+
+    /// True while a call is active (dialing, ringing, talking or held).
+    pub fn in_call(&self) -> bool {
+        !matches!(
+            self.call_status,
+            CallStatus::Ready | CallStatus::Ended | CallStatus::Error(_)
+        )
+    }
+}
+
+impl ConnStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ConnStatus::Disconnected => "Disconnected",
+            ConnStatus::Connecting => "Connecting…",
+            ConnStatus::Connected => "Registered",
+            ConnStatus::AuthFailed => "Auth failed",
+        }
+    }
+}
+
+impl CallStatus {
+    pub fn label(&self) -> String {
+        match self {
+            CallStatus::Ready => "Ready".to_string(),
+            CallStatus::Outgoing => "Calling…".to_string(),
+            CallStatus::Incoming(who) => {
+                if who.is_empty() {
+                    "Incoming call".to_string()
+                } else {
+                    format!("Incoming: {}", who)
+                }
+            }
+            CallStatus::Connecting => "Ringing…".to_string(),
+            CallStatus::Connected => "In call".to_string(),
+            CallStatus::OnHold => "On hold".to_string(),
+            CallStatus::Ended => "Call ended".to_string(),
+            CallStatus::Error(e) => format!("Error: {}", e),
+        }
+    }
 }

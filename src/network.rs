@@ -1,16 +1,18 @@
 //! TCP control + UDP audio tasks with reconnection.
 
 use crate::control::{ControlCmd, ControlEvent};
-use crate::crypto::{decrypt_packet, encrypt_packet, ReplayWindow, SessionKeys, VERSION};
+use crate::crypto::{decrypt_packet, encrypt_packet, ReplayWindow, SessionKeys};
 use crate::protocol::{decode_one, encode, CtrlMessage};
-use crate::state::{SessionInfo, AppState};
+use crate::state::{CallStatus, SessionInfo, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
+use std::net::UdpSocket as StdUdpSocket;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
@@ -19,42 +21,134 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 pub async fn run(
     mut cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
     event_tx: crossbeam_channel::Sender<ControlEvent>,
-    mut mic_pcma_rx: mpsc::Receiver<Vec<u8>>,
+    mic_pcma_rx: mpsc::Receiver<Vec<u8>>,
     spk_pcma_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<tokio::sync::Mutex<AppState>>,
 ) {
+    tracing::debug!("net: network::run started");
     let mut retry_delay = Duration::from_secs(1);
-    let mut connected_session: Option<SessionInfo> = None;
     let mut should_run = true;
 
-    // UDP socket (bound once)
-    let udp = match UdpSocket::bind("0.0.0.0:0").await {
+    // UDP socket (bound once) - use std socket for cloning, then convert to tokio
+    let std_udp = match StdUdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
         Err(e) => {
             let _ = event_tx.send(ControlEvent::Log(format!("udp bind failed: {}", e)));
             return;
         }
     };
+    std_udp.set_nonblocking(true).ok();
+    let udp = match UdpSocket::from_std(std_udp.try_clone().expect("udp clone")) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = event_tx.send(ControlEvent::Log(format!("udp convert failed: {}", e)));
+            return;
+        }
+    };
+    let udp_std = std_udp; // keep for cloning
+    tracing::debug!("net: UDP socket bound");
+
+    // Session state shared between tasks
+    let (session_tx, session_rx) = watch::channel(None::<SessionInfo>);
+
+    // Spawn persistent UDP receive task
+    let event_tx_udp = event_tx.clone();
+    let spk_pcma_tx_udp = spk_pcma_tx.clone();
+    let udp_udp = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: udp task: convert failed: {}", e); return; } };
+    let mut session_rx_udp = session_rx.clone();
+    tokio::spawn(async move {
+        let mut udp_buf = [0u8; READ_BUF];
+        let mut replay = ReplayWindow::new();
+        let mut session_opt: Option<SessionInfo> = None;
+        loop {
+            tokio::select! {
+                r = udp_udp.recv_from(&mut udp_buf) => {
+                    if let Ok((n, _)) = r {
+                        if let Some(sess) = &session_opt {
+                            match decrypt_packet(&sess.keys, &sess.session_id, &udp_buf[..n], &mut replay) {
+                                Ok((_seq, _ts, payload)) => {
+                                    let _ = spk_pcma_tx_udp.send(payload.to_vec()).await;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                _ = sleep(Duration::from_millis(100)) => {
+                    // Check current value without waiting for change
+                    if let Some(sess) = session_rx_udp.borrow().as_ref() {
+                        session_opt = Some(sess.clone());
+                    }
+                }
+            }
+        }
+    });
+
+    // Spawn persistent mic audio send task
+    // Use a shared Arc<Mutex> for session to avoid select! starvation
+    let session_mic = Arc::new(tokio::sync::Mutex::new(None::<SessionInfo>));
+    let session_mic_watch = session_mic.clone();
+    
+    // Task to watch session changes - use crossbeam channel for Send safety
+    let (session_update_tx, session_update_rx) = crossbeam_channel::bounded(1);
+    let mut session_rx_mic = session_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok(()) = session_rx_mic.changed().await {
+                if let Some(sess) = session_rx_mic.borrow().as_ref() {
+                    let _ = session_update_tx.send(sess.clone());
+                }
+            }
+        }
+    });
+
+    let udp_mic = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: mic task: convert failed: {}", e); return; } };
+    tokio::spawn(async move {
+        let mut mic_pcma_rx = mic_pcma_rx;
+        let mut seq_counter: u64 = 0;
+        loop {
+            // Check for session updates
+            if let Ok(sess) = session_update_rx.try_recv() {
+                let mut guard = session_mic_watch.lock().await;
+                *guard = Some(sess);
+            }
+            
+            let frame = mic_pcma_rx.recv().await;
+            if let Some(frame) = frame {
+                // Get current session
+                let session_opt = session_mic.lock().await.clone();
+                if let Some(sess) = session_opt {
+                    seq_counter += 1;
+                    if seq_counter % 50 == 0 {
+                        tracing::debug!("audio: sent {} mic packets", seq_counter);
+                    }
+                    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    let mut payload = [0u8; 160];
+                    payload.copy_from_slice(&frame[..160.min(frame.len())]);
+                    let pkt = encrypt_packet(&sess.keys, seq_counter, ts, &payload);
+                    let dest = format!("{}:{}", sess.server_host, sess.server_udp_port);
+                    if seq_counter <= 3 {
+                        tracing::debug!("net: mic task: sending audio to {}", dest);
+                    }
+                    if let Ok(addr) = dest.parse::<SocketAddr>() {
+                        match udp_mic.send_to(&pkt, addr).await {
+                            Ok(n) => { if seq_counter <= 3 { tracing::debug!("net: mic task: sent {} bytes to {}", n, addr); } }
+                            Err(e) => tracing::debug!("net: mic task: send_to failed: {}", e),
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     // Outer loop: wait for connect commands / run connection
     while should_run {
         // Wait for a Connect command when disconnected
-        // We'll poll cmd_rx
-        // If already connected, handle commands and IO
-        // Simpler: process commands in a loop with select
-
-        // Check for pending commands
-        // We'll do a select over cmd_rx and a small sleep to avoid busy loop when idle
-        // Actually use tokio select with crossbeam recv via spawn_blocking? crossbeam recv is sync.
-        // Use try_recv in loop.
         let cmd = cmd_rx.try_recv();
         match cmd {
-            Ok(ControlCmd::Connect) => {}
+            Ok(ControlCmd::Connect) => { tracing::debug!("net: got Connect cmd"); }
             Ok(ControlCmd::Shutdown) => { should_run = false; break; }
-            Ok(_) => {
-                // ignore until connected
-                continue;
-            }
+            Ok(_) => { continue; }
             Err(_) => {
                 sleep(Duration::from_millis(50)).await;
                 continue;
@@ -65,17 +159,18 @@ pub async fn run(
         let mut attempt = 0;
         'conn: loop {
             attempt += 1;
-            // get current config
             let (host, tcp_port, udp_port, password) = {
                 let st = state.lock().await;
+                tracing::debug!("net: password len={}", st.password.len());
                 (st.config.server_host.clone(), st.config.tcp_port, st.config.udp_port, st.password.clone())
             };
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connecting));
 
             let addr = format!("{}:{}", host, tcp_port);
+            tracing::debug!("net: connecting to {}", addr);
             match TcpStream::connect(&addr).await {
-                Ok(mut stream) => {
-                    // auth
+                Ok(stream) => {
+                    tracing::debug!("net: TCP connected");
                     let token = format!("req-{}", attempt);
                     let auth_msg = CtrlMessage {
                         command: "auth".into(),
@@ -84,147 +179,258 @@ pub async fn run(
                         ..Default::default()
                     };
                     let data = encode(&auth_msg);
-                    if stream.write_all(&data).await.is_err() {
-                        // retry
+                    let (mut rd, mut wr) = stream.into_split();
+
+                    if wr.write_all(&data).await.is_err() {
+                        tracing::debug!("net: auth write failed");
                     } else {
-                        // read response with timeout
+                        tracing::debug!("net: auth sent");
                         let mut buf = vec![0u8; READ_BUF];
-                        let auth_ok = match timeout(AUTH_TIMEOUT, stream.read(&mut buf)).await {
+                        let auth_ok = match timeout(AUTH_TIMEOUT, rd.read(&mut buf)).await {
                             Ok(Ok(n)) if n > 0 => {
-                                // decode
+                                tracing::debug!("net: auth response raw: {}", String::from_utf8_lossy(&buf[..n]));
                                 if let Some((msg, _)) = decode_one(&buf[..n]) {
-                                    msg.ok == Some(true) || msg.status.as_deref() == Some("ok") || msg.event.as_deref() == Some("auth_ok")
+                                    tracing::debug!("net: auth decoded: ok={:?}, status={:?}", msg.ok, msg.status);
+                                    msg.ok == Some(true) || msg.status.as_deref() == Some("ok")
                                 } else { false }
                             }
                             _ => false,
                         };
+                        tracing::debug!("net: auth_ok={}", auth_ok);
                         if !auth_ok {
                             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::AuthFailed));
                             let _ = event_tx.send(ControlEvent::Log("authentication failed".into()));
-                            // don't retry auth failures rapidly
                             sleep(Duration::from_secs(5)).await;
                             break 'conn;
                         }
                         let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connected));
                         let _ = event_tx.send(ControlEvent::Log("connected".into()));
 
+                        // Create per-connection channels
+                        let (tcp_msg_tx_sess, mut tcp_msg_rx_sess) = mpsc::channel::<CtrlMessage>(32);
+                        let (cmd_tx_sess, mut cmd_rx_sess) = mpsc::channel::<ControlCmd>(32);
+
                         // Request audio session
                         let req = CtrlMessage {
                             command: "get_audio_session".into(),
                             ..Default::default()
                         };
-                        let _ = stream.write_all(&encode(&req)).await;
+                        let _ = wr.write_all(&encode(&req)).await;
+                        tracing::debug!("net: get_audio_session sent");
 
-                        // Now enter IO loop
-                        let mut read_buf = Vec::new();
-                        let mut udp_buf = [0u8; READ_BUF];
-                        let mut replay = ReplayWindow::new();
-                        let mut seq_counter: u64 = 0;
-                        let mut session_opt: Option<SessionInfo> = connected_session.clone();
+                        // Resynchronise call state (in case a call is already active,
+                        // e.g. when the dialer reconnects mid-call).
+                        let state_req = CtrlMessage {
+                            command: "get_call_state".into(),
+                            ..Default::default()
+                        };
+                        let _ = wr.write_all(&encode(&state_req)).await;
+                        tracing::debug!("net: get_call_state sent");
 
+                        // Task 1: TCP read loop (per connection)
+                        let event_tx_tcp = event_tx.clone();
+                        let tcp_msg_tx_tcp = tcp_msg_tx_sess.clone();
+                        let (tcp_closed_tx, mut tcp_closed_rx) = tokio::sync::oneshot::channel::<()>();
+                        let mut rd_tcp = rd;
+                        tokio::spawn(async move {
+                            let mut read_buf = Vec::new();
+                            let mut tmp = [0u8; READ_BUF];
+                            loop {
+                                match rd_tcp.read(&mut tmp).await {
+                                    Ok(0) => {
+                                        tracing::debug!("net: tcp read: disconnected");
+                                        let _ = event_tx_tcp.send(ControlEvent::Log("tcp disconnected".into()));
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        read_buf.extend_from_slice(&tmp[..n]);
+                                        while let Some((msg, consumed)) = decode_one(&read_buf) {
+                                            read_buf.drain(..consumed);
+                                            tracing::debug!("net: tcp read: decoded cmd={} event={:?} type={:?} ok={:?}", msg.command, msg.event, msg.event_type, msg.ok);
+                                            // Forward session messages to session task
+                                            if msg.session_id.is_some() {
+                                                let _ = tcp_msg_tx_tcp.send(msg.clone()).await;
+                                            }
+                                            // Call-state resync response (has_call present)
+                                            if msg.has_call.is_some() {
+                                                if let Some(cs) = call_status_from_state(&msg) {
+                                                    let _ = event_tx_tcp.send(ControlEvent::CallStatus(cs));
+                                                }
+                                            }
+                                            // Forward events to event task
+                                            if msg.event == Some(true) {
+                                                if let Some(cs) = map_call_event(&msg) {
+                                                    let _ = event_tx_tcp.send(ControlEvent::CallStatus(cs));
+                                                }
+                                                let _ = event_tx_tcp.send(ControlEvent::Log(format!("event: {:?}", msg.event_type)));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!("net: tcp read error: {}", e);
+                                        let _ = event_tx_tcp.send(ControlEvent::Log(format!("tcp read err: {}", e)));
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = tcp_closed_tx.send(());
+                        });
+
+                        // Task 2: Session manager - processes session messages and commands (per connection)
+                        let event_tx_sess = event_tx.clone();
+                        let state_sess = state.clone();
+                        let mut wr_sess = wr;
+                        let session_tx_sess = session_tx.clone();
+                        let mut session_rx_sess = session_rx.clone();
+                        tokio::spawn(async move {
+                            let mut replay = ReplayWindow::new();
+                            let mut session_opt: Option<SessionInfo> = None;
+                            loop {
+                                tokio::select! {
+                                    // Process session messages from TCP
+                                    Some(msg) = tcp_msg_rx_sess.recv() => {
+                                        tracing::debug!("net: session mgr: got session msg");
+                                        if msg.session_id.is_some() {
+                                            if let Some(sid_hex) = &msg.session_id {
+                                                if let Some(tx) = &msg.session_key_tx {
+                                                    if let Some(rx) = &msg.session_key_rx {
+                                                        if let (Ok(sid_bytes), Ok(tx_bytes), Ok(rx_bytes)) =
+                                                            (hex_decode(sid_hex), hex_decode(tx), hex_decode(rx))
+                                                        {
+                                                            if sid_bytes.len() == 16 && tx_bytes.len() == 32 && rx_bytes.len() == 32 {
+                                                                let mut sid = [0u8; 16];
+                                                                sid.copy_from_slice(&sid_bytes);
+                                                                let mut tk = [0u8; 32];
+                                                                tk.copy_from_slice(&tx_bytes);
+                                                                let mut rk = [0u8; 32];
+                                                                rk.copy_from_slice(&rx_bytes);
+                                                                let host = state_sess.lock().await.config.server_host.clone();
+                                                                let port = msg.udp_port.unwrap_or(5000);
+                                                                let sess = SessionInfo {
+                                                                    session_id: sid,
+                                                                    keys: SessionKeys {
+                                                                        session_id: sid,
+                                                                        tx_key: tk,
+                                                                        rx_key: rk,
+                                                                    },
+                                                                    server_udp_port: port,
+                                                                    server_host: host,
+                                                                };
+                                                                session_opt = Some(sess.clone());
+                                                                let _ = session_tx_sess.send(Some(sess.clone()));
+                                                                let _ = event_tx_sess.send(ControlEvent::Session(sess));
+                                                                tracing::debug!("net: session mgr: session stored");
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Process commands
+                                    Some(cmd) = cmd_rx_sess.recv() => {
+                                        match cmd {
+                                            ControlCmd::Disconnect => {
+                                                let _ = wr_sess.shutdown().await;
+                                                break;
+                                            }
+                                            ControlCmd::Shutdown => { break; }
+                                            ControlCmd::Dial(n) => {
+                                                tracing::debug!("net: session mgr: sending dial {}", n);
+                                                let m = CtrlMessage {
+                                                    command: "dial".into(),
+                                                    params: serde_json::Value::String(n),
+                                                    ..Default::default()
+                                                };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::Answer => {
+                                                // Baresip's accept-incoming-call command is "accept"
+                                                let m = CtrlMessage { command: "accept".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::Hangup => {
+                                                let m = CtrlMessage { command: "hangup".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::Hold => {
+                                                let m = CtrlMessage { command: "hold".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::Resume => {
+                                                let m = CtrlMessage { command: "resume".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::GetStatus => {
+                                                let m = CtrlMessage { command: "get_status".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::GetCallState => {
+                                                let m = CtrlMessage { command: "get_call_state".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            ControlCmd::RequestAudioSession => {
+                                                let m = CtrlMessage { command: "get_audio_session".into(), ..Default::default() };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    // Periodic session update check
+                                    _ = sleep(Duration::from_millis(100)) => {
+                                        // Check current value without waiting for change
+                                        if let Some(sess) = session_rx_sess.borrow().as_ref() {
+                                            session_opt = Some(sess.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        // Main task: handle commands from UI and watch for TCP disconnect
+                        let mut peer_closed = false;
                         loop {
-                            // Check commands
+                            if tcp_closed_rx.try_recv().is_ok() {
+                                peer_closed = true;
+                                let _ = cmd_tx_sess.send(ControlCmd::Disconnect).await;
+                                let _ = session_tx.send(None);
+                                let _ = event_tx.send(ControlEvent::CallStatus(CallStatus::Ready));
+                                break;
+                            }
                             if let Ok(c) = cmd_rx.try_recv() {
                                 match c {
                                     ControlCmd::Disconnect => {
-                                        let _ = stream.shutdown().await;
+                                        let _ = cmd_tx_sess.send(ControlCmd::Disconnect).await;
+                                        let _ = session_tx.send(None);
+                                        let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Disconnected));
+                                        let _ = event_tx.send(ControlEvent::CallStatus(CallStatus::Ready));
                                         break 'conn;
                                     }
-                                    ControlCmd::Shutdown => { should_run = false; break 'conn; }
+                                    ControlCmd::Shutdown => {
+                                        should_run = false;
+                                        let _ = cmd_tx_sess.send(ControlCmd::Shutdown).await;
+                                        let _ = session_tx.send(None);
+                                        break 'conn;
+                                    }
                                     ControlCmd::Dial(n) => {
-                                        let m = CtrlMessage {
-                                            command: "dial".into(),
-                                            params: serde_json::Value::String(n),
-                                            ..Default::default()
-                                        };
-                                        let _ = stream.write_all(&encode(&m)).await;
+                                        tracing::debug!("net: main: queue dial {}", n);
+                                        let _ = cmd_tx_sess.send(ControlCmd::Dial(n)).await;
                                     }
-                                    ControlCmd::Answer => {
-                                        let m = CtrlMessage { command: "answer".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
-                                    ControlCmd::Hangup => {
-                                        let m = CtrlMessage { command: "hangup".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
-                                    ControlCmd::Hold => {
-                                        let m = CtrlMessage { command: "hold".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
-                                    ControlCmd::Resume => {
-                                        let m = CtrlMessage { command: "resume".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
-                                    ControlCmd::GetStatus => {
-                                        let m = CtrlMessage { command: "get_status".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
-                                    ControlCmd::RequestAudioSession => {
-                                        let m = CtrlMessage { command: "get_audio_session".into(), ..Default::default() };
-                                        let _ = stream.write_all(&encode(&m)).await;
-                                    }
+                                    ControlCmd::Answer => { let _ = cmd_tx_sess.send(ControlCmd::Answer).await; }
+                                    ControlCmd::Hangup => { let _ = cmd_tx_sess.send(ControlCmd::Hangup).await; }
+                                    ControlCmd::Hold => { let _ = cmd_tx_sess.send(ControlCmd::Hold).await; }
+                                    ControlCmd::Resume => { let _ = cmd_tx_sess.send(ControlCmd::Resume).await; }
+                                    ControlCmd::GetStatus => { let _ = cmd_tx_sess.send(ControlCmd::GetStatus).await; }
+                                    ControlCmd::GetCallState => { let _ = cmd_tx_sess.send(ControlCmd::GetCallState).await; }
+                                    ControlCmd::RequestAudioSession => { let _ = cmd_tx_sess.send(ControlCmd::RequestAudioSession).await; }
                                     _ => {}
                                 }
                             }
-
-                            // UDP receive
-                            // TCP read
-                            let mut tmp = [0u8; READ_BUF];
-                            tokio::select! {
-                                r = stream.read(&mut tmp) => {
-                                    match r {
-                                        Ok(0) => { // disconnected
-                                            let _ = event_tx.send(ControlEvent::Log("tcp disconnected".into()));
-                                            break;
-                                        }
-                                        Ok(n) => {
-                                            read_buf.extend_from_slice(&tmp[..n]);
-                                            // parse all complete messages
-                                            while let Some((msg, consumed)) = decode_one(&read_buf) {
-                                                read_buf.drain(..consumed);
-                                                handle_server_msg(&msg, &event_tx, &mut session_opt, &state).await;
-                                                if let Some(s) = &session_opt {
-                                                    connected_session = Some(s.clone());
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            let _ = event_tx.send(ControlEvent::Log(format!("tcp read err: {}", e)));
-                                            break;
-                                        }
-                                    }
-                                }
-                                // mic audio -> encrypt & send
-                                Some(frame) = mic_pcma_rx.recv() => {
-                                    if let Some(sess) = &session_opt {
-                                        seq_counter += 1;
-                                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                                        let mut payload = [0u8; 160];
-                                        payload.copy_from_slice(&frame[..160.min(frame.len())]);
-                                        let pkt = encrypt_packet(&sess.keys, seq_counter, ts, &payload);
-                                        let dest = format!("{}:{}", sess.server_host, sess.server_udp_port);
-                                        if let Ok(addr) = dest.parse::<SocketAddr>() {
-                                            let _ = udp.send_to(&pkt, addr).await;
-                                        }
-                                    }
-                                }
-                                // UDP receive
-                                r = udp.recv_from(&mut udp_buf) => {
-                                    if let Ok((n, _)) = r {
-                                        if let Some(sess) = &session_opt {
-                                            match decrypt_packet(&sess.keys, &sess.session_id, &udp_buf[..n], &mut replay) {
-                                                Ok((_seq, _ts, payload)) => {
-                                                    let _ = spk_pcma_tx.send(payload.to_vec()).await;
-                                                }
-                                                Err(_) => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            sleep(Duration::from_millis(10)).await;
                         }
-                        // exited IO loop -> connection lost; fall through to retry
-                        break 'conn;
+                        if peer_closed {
+                            retry_delay = Duration::from_secs(1);
+                        }
                     }
                 }
                 Err(e) => {
@@ -236,11 +442,9 @@ pub async fn run(
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Disconnected));
             sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-            // add jitter
             let jitter = rand::random::<u64>() % 200;
             sleep(Duration::from_millis(jitter)).await;
 
-            // check for disconnect command
             if let Ok(ControlCmd::Disconnect) = cmd_rx.try_recv() {
                 break 'conn;
             }
@@ -253,100 +457,6 @@ pub async fn run(
     }
 }
 
-async fn handle_server_msg(
-    msg: &CtrlMessage,
-    event_tx: &crossbeam_channel::Sender<ControlEvent>,
-    session_opt: &mut Option<SessionInfo>,
-    state: &Arc<tokio::sync::Mutex<AppState>>,
-) {
-    if let Some(ev) = &msg.event {
-        match ev.as_str() {
-            "call_incoming" => {
-                let caller = msg.value.as_ref().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-                let _ = event_tx.send(ControlEvent::Incoming(caller.clone()));
-                let _ = event_tx.send(ControlEvent::CallStatus(crate::state::CallStatus::Incoming(caller)));
-            }
-            "call_outgoing" => {
-                let _ = event_tx.send(ControlEvent::CallStatus(crate::state::CallStatus::Outgoing));
-            }
-            "call_connected" => {
-                let _ = event_tx.send(ControlEvent::CallStatus(crate::state::CallStatus::Connected));
-            }
-            "call_ended" => {
-                let _ = event_tx.send(ControlEvent::CallStatus(crate::state::CallStatus::Ended));
-            }
-            "call_on_hold" => {
-                let _ = event_tx.send(ControlEvent::CallStatus(crate::state::CallStatus::OnHold));
-            }
-            "audio_session" => {
-                // parse session
-                if let Some(sid_hex) = &msg.session_id {
-                    if let Some(tx) = &msg.session_key_tx {
-                        if let Some(rx) = &msg.session_key_rx {
-                            if let (Ok(sid_bytes), Ok(tx_bytes), Ok(rx_bytes)) = (hex_decode(sid_hex), hex_decode(tx), hex_decode(rx)) {
-                                if sid_bytes.len() == 16 && tx_bytes.len() == 32 && rx_bytes.len() == 32 {
-                                    let mut sid = [0u8; 16];
-                                    sid.copy_from_slice(&sid_bytes);
-                                    let mut tk = [0u8; 32];
-                                    tk.copy_from_slice(&tx_bytes);
-                                    let mut rk = [0u8; 32];
-                                    rk.copy_from_slice(&rx_bytes);
-                                    let host = state.lock().await.config.server_host.clone();
-                                    let port = msg.udp_port.unwrap_or(5000);
-                                    let sess = SessionInfo {
-                                        session_id: sid,
-                                        keys: SessionKeys { session_id: sid, tx_key: tk, rx_key: rk },
-                                        server_udp_port: port,
-                                        server_host: host,
-                                    };
-                                    *session_opt = Some(sess.clone());
-                                    let _ = event_tx.send(ControlEvent::Session(sess));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    // session may be delivered as a command response
-    if msg.session_id.is_some() {
-        if let Some(sid_hex) = &msg.session_id {
-            if let Some(tx) = &msg.session_key_tx {
-                if let Some(rx) = &msg.session_key_rx {
-                    if let (Ok(sid_bytes), Ok(tx_bytes), Ok(rx_bytes)) =
-                        (hex_decode(sid_hex), hex_decode(tx), hex_decode(rx))
-                    {
-                        if sid_bytes.len() == 16 && tx_bytes.len() == 32 && rx_bytes.len() == 32 {
-                            let mut sid = [0u8; 16];
-                            sid.copy_from_slice(&sid_bytes);
-                            let mut tk = [0u8; 32];
-                            tk.copy_from_slice(&tx_bytes);
-                            let mut rk = [0u8; 32];
-                            rk.copy_from_slice(&rx_bytes);
-                            let host = state.lock().await.config.server_host.clone();
-                            let port = msg.udp_port.unwrap_or(5000);
-                            let sess = SessionInfo {
-                                session_id: sid,
-                                keys: SessionKeys {
-                                    session_id: sid,
-                                    tx_key: tk,
-                                    rx_key: rk,
-                                },
-                                server_udp_port: port,
-                                server_host: host,
-                            };
-                            *session_opt = Some(sess.clone());
-                            let _ = event_tx.send(ControlEvent::Session(sess));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
     if s.len() % 2 != 0 { return Err(()); }
     (0..s.len())
@@ -355,3 +465,48 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
+/// Translate a Baresip `get_call_state` response into a UI call status.
+fn call_status_from_state(msg: &CtrlMessage) -> Option<CallStatus> {
+    match msg.has_call {
+        Some(false) => Some(CallStatus::Ready),
+        Some(true) => {
+            if msg.call_incoming == Some(true) {
+                return Some(CallStatus::Incoming(
+                    msg.peeruri.clone().unwrap_or_default(),
+                ));
+            }
+            if msg.on_hold == Some(true) {
+                return Some(CallStatus::OnHold);
+            }
+            let cs = match msg.call_state.as_deref() {
+                Some("INCOMING") => {
+                    return Some(CallStatus::Incoming(
+                        msg.peeruri.clone().unwrap_or_default(),
+                    ))
+                }
+                Some("OUTGOING") => CallStatus::Outgoing,
+                Some("RINGING") | Some("EARLY") => CallStatus::Connecting,
+                Some("ESTABLISHED") => CallStatus::Connected,
+                Some("TERMINATED") | Some("IDLE") => CallStatus::Ready,
+                _ => CallStatus::Connected,
+            };
+            Some(cs)
+        }
+        None => None,
+    }
+}
+
+/// Translate a Baresip call event into a UI call status.
+fn map_call_event(msg: &CtrlMessage) -> Option<CallStatus> {
+    let t = msg.event_type.as_deref()?;
+    Some(match t {
+        "CALL_INCOMING" => CallStatus::Incoming(msg.peeruri.clone().unwrap_or_default()),
+        "CALL_OUTGOING" => CallStatus::Outgoing,
+        "CALL_RINGING" | "CALL_PROGRESS" => CallStatus::Connecting,
+        "CALL_ANSWERED" | "CALL_ESTABLISHED" => CallStatus::Connected,
+        "CALL_CLOSED" => CallStatus::Ended,
+        "CALL_HOLD" => CallStatus::OnHold,
+        "CALL_RESUME" => CallStatus::Connected,
+        _ => return None,
+    })
+}

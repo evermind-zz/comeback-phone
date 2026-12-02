@@ -12,6 +12,7 @@ pub enum ControlCmd {
     Hold,
     Resume,
     GetStatus,
+    GetCallState,
     RequestAudioSession,
     Shutdown,
 }

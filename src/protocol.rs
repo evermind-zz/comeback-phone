@@ -12,7 +12,15 @@ pub struct CtrlMessage {
     #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
-    pub event: Option<String>,
+    pub event: Option<bool>,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(rename = "type", default)]
+    pub event_type: Option<String>,
+    #[serde(default)]
+    pub param: Option<String>,
+    #[serde(default)]
+    pub peeruri: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -27,6 +35,16 @@ pub struct CtrlMessage {
     pub session_key_rx: Option<String>,
     #[serde(default)]
     pub udp_port: Option<u16>,
+    #[serde(default)]
+    pub has_call: Option<bool>,
+    #[serde(default)]
+    pub call_state: Option<String>,
+    #[serde(default)]
+    pub call_incoming: Option<bool>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub on_hold: Option<bool>,
 }
 
 impl CtrlMessage {
