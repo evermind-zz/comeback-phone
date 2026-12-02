@@ -1,6 +1,9 @@
+use crate::audio::{AudioControls, AudioHandles};
 use crate::control::{ControlCmd, ControlEvent};
+use crate::recorder::{self, SharedRecorder, WavRecorder};
 use crate::state::{AppState, CallStatus, ConnStatus};
 use crossbeam_channel::{Receiver, Sender};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -12,7 +15,14 @@ pub struct ComeBackPhoneApp {
     pub spk_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub state: Arc<tokio::sync::Mutex<AppState>>,
     pub rt: Handle,
-    pub audio_started: bool,
+    pub audio_controls: AudioControls,
+    pub audio_handles: Option<AudioHandles>,
+    pub auto_connect_attempted: bool,
+    pub auto_record_attempted: bool,
+    pub recording: bool,
+    pub spk_rec: Option<SharedRecorder>,
+    pub mic_rec: Option<SharedRecorder>,
+    pub last_rec_dir: Option<String>,
 }
 
 impl ComeBackPhoneApp {
@@ -24,6 +34,20 @@ impl ComeBackPhoneApp {
         state: Arc<tokio::sync::Mutex<AppState>>,
         rt: Handle,
     ) -> Self {
+        let (mute, mic_vol, spk_vol, noise_cancel, noise_strength, echo_cancel) = {
+            let st = rt.block_on(state.lock());
+            (
+                st.mute.clone(),
+                st.config.mic_volume,
+                st.config.spk_volume,
+                st.config.noise_cancel,
+                st.config.noise_strength,
+                st.config.echo_cancel,
+            )
+        };
+        let audio_controls = AudioControls::new(mute, mic_vol, spk_vol)
+            .with_noise_cancel(noise_cancel, noise_strength)
+            .with_echo_cancel(echo_cancel);
         Self {
             cmd_tx,
             event_rx,
@@ -31,8 +55,104 @@ impl ComeBackPhoneApp {
             spk_rx: Some(spk_rx),
             state,
             rt,
-            audio_started: false,
+            audio_controls,
+            audio_handles: None,
+            auto_connect_attempted: false,
+            auto_record_attempted: false,
+            recording: false,
+            spk_rec: None,
+            mic_rec: None,
+            last_rec_dir: None,
         }
+    }
+
+    pub fn start_recording(&mut self) {
+        if self.recording {
+            return;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let spk_path = base.join(format!("rec-{}-spk.wav", ts));
+        let mic_path = base.join(format!("rec-{}-mic.wav", ts));
+
+        let mut st = self.rt.block_on(self.state.lock());
+        st.config.record_enabled = true;
+        let _ = st.config.save();
+        match (
+            WavRecorder::create(&spk_path, 8000, 1),
+            WavRecorder::create(&mic_path, 8000, 1),
+        ) {
+            (Ok(sr), Ok(mr)) => {
+                let s_shared = recorder::shared(sr);
+                let m_shared = recorder::shared(mr);
+                if let Ok(mut g) = self.audio_controls.spk_recorder.lock() {
+                    *g = Some(s_shared.clone());
+                }
+                if let Ok(mut g) = self.audio_controls.mic_recorder.lock() {
+                    *g = Some(m_shared.clone());
+                }
+                self.spk_rec = Some(s_shared);
+                self.mic_rec = Some(m_shared);
+                self.recording = true;
+                self.last_rec_dir = Some(format!(
+                    "{} & {}",
+                    spk_path.file_name().unwrap_or_default().to_string_lossy(),
+                    mic_path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+                st.log(format!(
+                    "recording started: {} / {}",
+                    spk_path.display(),
+                    mic_path.display()
+                ));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                st.log(format!("recording failed: {}", e));
+            }
+        }
+    }
+
+    pub fn stop_recording(&mut self) {
+        self.finish_recording(true);
+    }
+
+    /// Finalize both WAV files. `clear_persisted` controls whether the
+    /// "record on startup" preference is turned off (true for an explicit user
+    /// stop, false when merely shutting down so it is restored next launch).
+    fn finish_recording(&mut self, clear_persisted: bool) {
+        if !self.recording {
+            return;
+        }
+        if let Ok(mut g) = self.audio_controls.spk_recorder.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.audio_controls.mic_recorder.lock() {
+            *g = None;
+        }
+        let sb = self.spk_rec.take().and_then(|r| recorder::finish_shared(&r)).unwrap_or(0);
+        let mb = self.mic_rec.take().and_then(|r| recorder::finish_shared(&r)).unwrap_or(0);
+        self.recording = false;
+        let mut st = self.rt.block_on(self.state.lock());
+        if clear_persisted {
+            st.config.record_enabled = false;
+            let _ = st.config.save();
+        }
+        st.log(format!(
+            "recording stopped (spk {:.1}s, mic {:.1}s)",
+            sb as f64 / 16000.0,
+            mb as f64 / 16000.0
+        ));
+    }
+}
+
+impl Drop for ComeBackPhoneApp {
+    fn drop(&mut self) {
+        // Finalize files but keep the "record on startup" preference so the
+        // next launch resumes recording to a new file.
+        self.finish_recording(false);
+        let _ = self.cmd_tx.send(ControlCmd::Shutdown);
     }
 }
 
@@ -66,19 +186,37 @@ impl eframe::App for ComeBackPhoneApp {
             }
         }
 
-        // start audio lazily when connected
+        // Update live audio levels from AudioControls
         {
             let mut st = self.rt.block_on(self.state.lock());
-            if st.conn_status == ConnStatus::Connected && !self.audio_started {
+            st.mic_level = self.audio_controls.mic_level();
+            st.spk_level = self.audio_controls.spk_level();
+        }
+
+        // Start audio lazily when connected and KEEP AudioHandles alive!
+        if self.audio_handles.is_none() {
+            let mut st = self.rt.block_on(self.state.lock());
+            if st.conn_status == ConnStatus::Connected {
                 let mic_name = st.config.mic_device.clone();
                 let spk_name = st.config.spk_device.clone();
                 let mic_tx = self.mic_tx.clone();
-                let mute = st.mute.clone();
                 if let Some(spk_rx) = self.spk_rx.take() {
-                    match crate::audio::start(mic_name.as_deref(), spk_name.as_deref(), mic_tx, spk_rx, mute) {
-                        Ok(_) => {
+                    match crate::audio::start(
+                        mic_name.as_deref(),
+                        spk_name.as_deref(),
+                        mic_tx,
+                        spk_rx,
+                        self.audio_controls.clone(),
+                    ) {
+                        Ok(handles) => {
+                            st.config.mic_device = Some(handles.mic_name.clone());
+                            st.config.spk_device = Some(handles.spk_name.clone());
+                            st.log(format!(
+                                "audio started: mic={} ({}Hz), spk={} ({}Hz)",
+                                handles.mic_name, handles.mic_rate, handles.spk_name, handles.spk_rate
+                            ));
                             st.audio_running = true;
-                            self.audio_started = true;
+                            self.audio_handles = Some(handles);
                         }
                         Err(e) => {
                             st.log(format!("audio start failed: {}", e));
@@ -88,7 +226,37 @@ impl eframe::App for ComeBackPhoneApp {
             }
         }
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // Restore recording if it was active when the app was last closed.
+        if !self.auto_record_attempted {
+            let should_record = {
+                let st = self.rt.block_on(self.state.lock());
+                st.config.record_enabled
+            };
+            if !should_record {
+                self.auto_record_attempted = true;
+            } else if self.audio_handles.is_some() {
+                // Wait until the audio streams are up, then start a fresh file.
+                self.auto_record_attempted = true;
+                if !self.recording {
+                    self.start_recording();
+                }
+            }
+        }
+
+        // Auto-connect on startup (once) if enabled and we have a password.
+        if !self.auto_connect_attempted {
+            let mut st = self.rt.block_on(self.state.lock());
+            self.auto_connect_attempted = true;
+            if st.config.auto_connect
+                && st.conn_status == ConnStatus::Disconnected
+                && !st.password.is_empty()
+            {
+                st.log("auto-connecting…");
+                let _ = self.cmd_tx.send(ControlCmd::Connect);
+            }
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
