@@ -10,10 +10,13 @@ See separate repo [https://github.com/evermind-zz/baresip]
 
 2. **Desktop client** `comeback-phone/` — native Rust (eframe/egui + wgpu) dialer.
 
-## Protocol summary
+## Communication, Ports & Encryption
 
-- Control: TCP, netstring-framed JSON. First message must be `auth`.
-- Audio: dedicated UDP port, 20 ms PCMA (G.711 A-law) frames, 160 bytes, AEAD-encrypted.
+| Channel | Protocol & Port | Encryption | Notes |
+|---|---|---|---|
+| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **Unencrypted** (netstring JSON) | Password-authenticated (`auth` must be first message). **Must run over VPN** (e.g. WireGuard/Tailscale). |
+| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Per-session 256-bit TX/RX keys + 128-bit `session_id` negotiated via `get_audio_session` over TCP. Header is AAD; 64-bit sequence number prevents replay. |
+| **Baresip ↔ SIP PBX/Provider** | SIP (UDP/TCP `5060`) + RTP | Depends on PBX (unencrypted UDP/RTP by default on LAN) | Handled directly by Baresip; `netaudio_port` must stay outside Baresip's RTP port range. |
 
 ### Control message example
 
@@ -28,7 +31,7 @@ Netstring framed: `<len>:{json},`.
 ```
 [version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext:160][tag:16]
 ```
-Nonce = seq (8 bytes BE) + 4 zero bytes. AAD = header (version+sid+seq+timestamp).
+Nonce = `seq` (8 bytes BE) + 4 zero bytes. AAD = header (`version` + `session_id` + `seq` + `timestamp`).
 
 ## Build (client)
 
