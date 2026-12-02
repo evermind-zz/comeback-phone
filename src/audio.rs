@@ -2,17 +2,114 @@
 
 use crate::audio_devices;
 use crate::codec;
-use crate::resampler::{downmix_to_mono, StreamResampler};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use crate::denoise::NoiseSuppressor;
+use crate::recorder::{self, SharedRecorder};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+/// Shared real-time audio controls (volume, mute, levels, optional recorders).
+#[derive(Clone)]
+pub struct AudioControls {
+    pub mute: Arc<AtomicBool>,
+    mic_gain: Arc<AtomicU32>,
+    spk_gain: Arc<AtomicU32>,
+    mic_level: Arc<AtomicU32>,
+    spk_level: Arc<AtomicU32>,
+    noise_cancel: Arc<AtomicBool>,
+    noise_strength: Arc<AtomicU32>,
+    echo_cancel: Arc<AtomicBool>,
+    pub spk_recorder: Arc<Mutex<Option<SharedRecorder>>>,
+    pub mic_recorder: Arc<Mutex<Option<SharedRecorder>>>,
+}
+
+impl AudioControls {
+    pub fn new(mute: Arc<AtomicBool>, mic_vol: f32, spk_vol: f32) -> Self {
+        Self {
+            mute,
+            mic_gain: Arc::new(AtomicU32::new(mic_vol.clamp(0.0, 2.0).to_bits())),
+            spk_gain: Arc::new(AtomicU32::new(spk_vol.clamp(0.0, 2.0).to_bits())),
+            mic_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            spk_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            noise_cancel: Arc::new(AtomicBool::new(true)),
+            noise_strength: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            echo_cancel: Arc::new(AtomicBool::new(true)),
+            spk_recorder: Arc::new(Mutex::new(None)),
+            mic_recorder: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_noise_cancel(mut self, enabled: bool, strength: f32) -> Self {
+        self.noise_cancel.store(enabled, Ordering::Relaxed);
+        self.noise_strength
+            .store(strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self
+    }
+
+    pub fn with_echo_cancel(mut self, enabled: bool) -> Self {
+        self.echo_cancel.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_echo_cancel(&self, enabled: bool) {
+        self.echo_cancel.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn echo_cancel(&self) -> bool {
+        self.echo_cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn set_noise_cancel(&self, enabled: bool) {
+        self.noise_cancel.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn noise_cancel(&self) -> bool {
+        self.noise_cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn set_noise_strength(&self, v: f32) {
+        self.noise_strength
+            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn noise_strength(&self) -> f32 {
+        f32::from_bits(self.noise_strength.load(Ordering::Relaxed))
+    }
+
+    pub fn set_mic_volume(&self, v: f32) {
+        self.mic_gain.store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn mic_volume(&self) -> f32 {
+        f32::from_bits(self.mic_gain.load(Ordering::Relaxed))
+    }
+
+    pub fn set_spk_volume(&self, v: f32) {
+        self.spk_gain.store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn spk_volume(&self) -> f32 {
+        f32::from_bits(self.spk_gain.load(Ordering::Relaxed))
+    }
+
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+    }
+
+    pub fn spk_level(&self) -> f32 {
+        f32::from_bits(self.spk_level.load(Ordering::Relaxed))
+    }
+}
 
 pub struct AudioHandles {
     _input_stream: cpal::Stream,
     _output_stream: cpal::Stream,
     pub mic_rate: u32,
     pub spk_rate: u32,
+    pub mic_name: String,
+    pub spk_name: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +122,88 @@ pub enum AudioError {
     Stream(String),
 }
 
+/// Simple linear resampler for callback use (downsampling mic -> 8kHz).
+struct CallbackResampler {
+    ratio: f32,
+    pos: f32,
+    last_sample: f32,
+}
+
+impl CallbackResampler {
+    fn new(from_rate: u32, to_rate: u32) -> Self {
+        Self {
+            ratio: to_rate as f32 / from_rate as f32,
+            pos: 0.0,
+            last_sample: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: &[f32], output: &mut [f32]) -> usize {
+        let mut out_idx = 0;
+        for &sample in input {
+            self.pos += self.ratio;
+            while self.pos >= 1.0 && out_idx < output.len() {
+                let t = self.pos - 1.0;
+                let interpolated = self.last_sample + t * (sample - self.last_sample);
+                output[out_idx] = interpolated;
+                out_idx += 1;
+                self.pos -= 1.0;
+            }
+            self.last_sample = sample;
+        }
+        out_idx
+    }
+}
+
+/// Smooth linear upsampler pulling from a continuous 8kHz mono FIFO queue.
+struct OutputResampler {
+    step: f64, // 8000.0 / out_rate
+    phase: f64,
+    prev: f32,
+    curr: f32,
+    has_curr: bool,
+}
+
+impl OutputResampler {
+    fn new(out_rate: u32) -> Self {
+        Self {
+            step: 8000.0 / (out_rate.max(1) as f64),
+            phase: 0.0,
+            prev: 0.0,
+            curr: 0.0,
+            has_curr: false,
+        }
+    }
+
+    fn next_sample(&mut self, queue: &mut VecDeque<f32>) -> f32 {
+        if !self.has_curr {
+            if let Some(s) = queue.pop_front() {
+                self.prev = s;
+                self.curr = s;
+                self.has_curr = true;
+            } else {
+                return 0.0;
+            }
+        }
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.prev = self.curr;
+            if let Some(s) = queue.pop_front() {
+                self.curr = s;
+            } else {
+                // Underrun: decay smoothly toward zero
+                self.curr = 0.0;
+                self.has_curr = false;
+                return 0.0;
+            }
+        }
+        let t = self.phase as f32;
+        let out = self.prev + t * (self.curr - self.prev);
+        self.phase += self.step;
+        out
+    }
+}
+
 /// Start audio. Mic PCMA frames (160 bytes) are sent on `mic_tx`. Incoming PCMA frames
 /// are received on `spk_rx` and played.
 pub fn start(
@@ -32,15 +211,19 @@ pub fn start(
     spk_name: Option<&str>,
     mic_tx: mpsc::Sender<Vec<u8>>,
     mut spk_rx: mpsc::Receiver<Vec<u8>>,
-    mute: Arc<AtomicBool>,
+    controls: AudioControls,
 ) -> Result<AudioHandles, AudioError> {
-    let host = cpal::default_host();
+    let _host = cpal::default_host();
 
     // Input device
-    let in_dev = match mic_name {
-        Some(n) => audio_devices::find_input(n).ok_or_else(|| AudioError::NoDevice(n.into()))?,
-        None => host.default_input_device().ok_or_else(|| AudioError::NoDevice("default input".into()))?,
+    let in_dev = match mic_name.filter(|s| !s.is_empty()) {
+        Some(n) => audio_devices::find_input(n)
+            .or_else(audio_devices::pick_reasonable_input)
+            .ok_or_else(|| AudioError::NoDevice(n.into()))?,
+        None => audio_devices::pick_reasonable_input()
+            .ok_or_else(|| AudioError::NoDevice("default input".into()))?,
     };
+    let resolved_mic_name = audio_devices::device_name(&in_dev);
     let in_cfg = in_dev
         .default_input_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
@@ -48,34 +231,95 @@ pub fn start(
     let in_channels = in_cfg.channels() as usize;
 
     // Output device
-    let out_dev = match spk_name {
-        Some(n) => audio_devices::find_output(n).ok_or_else(|| AudioError::NoDevice(n.into()))?,
-        None => host.default_output_device().ok_or_else(|| AudioError::NoDevice("default output".into()))?,
+    let out_dev = match spk_name.filter(|s| !s.is_empty()) {
+        Some(n) => audio_devices::find_output(n)
+            .or_else(audio_devices::pick_reasonable_output)
+            .ok_or_else(|| AudioError::NoDevice(n.into()))?,
+        None => audio_devices::pick_reasonable_output()
+            .ok_or_else(|| AudioError::NoDevice("default output".into()))?,
     };
+    let resolved_spk_name = audio_devices::device_name(&out_dev);
     let out_cfg = out_dev
         .default_output_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
     let out_rate = out_cfg.sample_rate();
     let out_channels = out_cfg.channels() as usize;
 
-    // Ring buffers: mic capture (f32) -> processor task via channel? We'll process inline in callback? No—callbacks must not block/alloc heavy. 
-    // We push raw f32 into a ringbuf, and a separate thread converts. Use a thread for processing to keep callback minimal.
-    use ringbuf::traits::{Consumer, Producer, Split};
-    use ringbuf::HeapRb;
+    // Channel for PCMA frames from mic callback to network thread
+    let (pcma_tx, pcma_rx): (
+        crossbeam_channel::Sender<Vec<u8>>,
+        crossbeam_channel::Receiver<Vec<u8>>,
+    ) = crossbeam_channel::bounded(100);
 
-    let mic_rb = HeapRb::<f32>::new(1 << 16);
-    let (mut mic_prod, mut mic_cons) = mic_rb.split();
+    // Continuous 8kHz mono float queue for speaker playback (max ~400ms = 3200 samples)
+    let spk_queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
+    let spk_queue_cb = Arc::clone(&spk_queue);
 
-    let spk_rb = HeapRb::<f32>::new(1 << 16);
-    let (mut spk_prod, mut spk_cons) = spk_rb.split();
+    // Resampler state for mic callback (in_rate -> 8kHz mono)
+    let resampler = Arc::new(Mutex::new(CallbackResampler::new(in_rate, 8000)));
+    let resampler_cb = Arc::clone(&resampler);
+    let accum = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let accum_cb = Arc::clone(&accum);
+    let denoiser = Arc::new(Mutex::new(NoiseSuppressor::new()));
+    let denoiser_cb = Arc::clone(&denoiser);
 
-    // Input stream: push samples into mic_prod
+    let mic_controls = controls.clone();
     let in_stream = in_dev
         .build_input_stream(
             in_cfg.config(),
             move |data: &[f32], _| {
-                for &s in data {
-                    let _ = mic_prod.try_push(s);
+                let muted = mic_controls.mute.load(Ordering::Relaxed);
+                let gain = if muted { 0.0 } else { mic_controls.mic_volume() };
+
+                // Downmix to mono + apply gain
+                let mut mono = Vec::with_capacity(data.len() / in_channels.max(1));
+                let mut peak = 0.0f32;
+                for ch in data.chunks(in_channels.max(1)) {
+                    let sum: f32 = ch.iter().sum();
+                    let s = (sum / in_channels.max(1) as f32 * gain).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
+                    mono.push(s);
+                }
+                mic_controls.mic_level.store(peak.to_bits(), Ordering::Relaxed);
+
+                // Resample to 8kHz
+                let est = ((mono.len() as f64 * 8000.0 / in_rate.max(1) as f64).ceil() as usize) + 16;
+                let mut resampled = vec![0.0f32; est];
+                let out_len = {
+                    let mut r = resampler_cb.lock().unwrap();
+                    r.process(&mono, &mut resampled)
+                };
+                resampled.truncate(out_len);
+
+                // Noise cancellation (WebRTC NS) + echo cancellation (WebRTC AEC3)
+                // to remove steady fan noise and speaker echo.
+                let cleaned = if mic_controls.noise_cancel() {
+                    let strength = mic_controls.noise_strength();
+                    let mut ns = denoiser_cb.lock().unwrap();
+                    ns.set_echo_cancel(mic_controls.echo_cancel());
+                    ns.process(&resampled, strength)
+                } else {
+                    resampled
+                };
+
+                // Accumulate and emit 160-sample (20ms) PCMA frames
+                let mut acc = accum_cb.lock().unwrap();
+                acc.extend_from_slice(&cleaned);
+                while acc.len() >= 160 {
+                    let frame: Vec<f32> = acc.drain(..160).collect();
+                    let mut pcm = [0i16; 160];
+                    for (i, s) in frame.iter().enumerate() {
+                        let v = (s * 32767.0).clamp(-32768.0, 32767.0);
+                        pcm[i] = v as i16;
+                    }
+                    if let Ok(guard) = mic_controls.mic_recorder.lock() {
+                        if let Some(rec) = guard.as_ref() {
+                            recorder::write_shared(rec, &pcm);
+                        }
+                    }
+                    let mut alaw = [0u8; 160];
+                    codec::encode_pcm_to_alaw(&pcm, &mut alaw);
+                    let _ = pcma_tx.try_send(alaw.to_vec());
                 }
             },
             |e| tracing::error!("input stream error: {}", e),
@@ -84,14 +328,27 @@ pub fn start(
         .map_err(|e| AudioError::Stream(e.to_string()))?;
     in_stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
 
-    // Output stream: pull from spk_cons
+    // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
+    let out_resampler = Arc::new(Mutex::new(OutputResampler::new(out_rate)));
+    let out_resampler_cb = Arc::clone(&out_resampler);
+    let spk_controls = controls.clone();
     let out_stream = out_dev
         .build_output_stream(
             out_cfg.config(),
             move |data: &mut [f32], _| {
-                for s in data.iter_mut() {
-                    *s = spk_cons.try_pop().unwrap_or(0.0);
+                let gain = spk_controls.spk_volume();
+                let ch = out_channels.max(1);
+                let mut q = spk_queue_cb.lock().unwrap();
+                let mut r = out_resampler_cb.lock().unwrap();
+                let mut peak = 0.0f32;
+                for frame in data.chunks_mut(ch) {
+                    let s = (r.next_sample(&mut q) * gain).clamp(-1.0, 1.0);
+                    peak = peak.max(s.abs());
+                    for sample in frame.iter_mut() {
+                        *sample = s;
+                    }
                 }
+                spk_controls.spk_level.store(peak.to_bits(), Ordering::Relaxed);
             },
             |e| tracing::error!("output stream error: {}", e),
             None,
@@ -99,103 +356,55 @@ pub fn start(
         .map_err(|e| AudioError::Stream(e.to_string()))?;
     out_stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
 
-    // Processing thread for mic: read mic_cons -> downmix -> resample -> frame -> encode -> send
+    // Network forwarding thread: mic PCMA -> tokio channel
     let mic_tx_c = mic_tx.clone();
-    let in_ch = in_channels;
-    let in_r = in_rate;
-    let mute_c = mute.clone();
     std::thread::spawn(move || {
-        let mut resampler = match StreamResampler::new(in_r, 8000) {
-            Ok(r) => r,
-            Err(e) => { tracing::error!("resampler: {}", e); return; }
-        };
-        let mut accum: Vec<f32> = Vec::new();
-        loop {
-            if mute_c.load(Ordering::Relaxed) {
-                // drain to avoid overflow
-                while mic_cons.try_pop().is_some() {}
-                // emit silence frame
-                let alaw = [codec::pcm_to_alaw(0); 160]; // 0 pcm -> silence-ish
-                // Actually encode zeros:
-                let mut pcm = [0i16; 160];
-                let mut a = [0u8; 160];
-                codec::encode_pcm_to_alaw(&pcm, &mut a);
-                let _ = alaw;
-                if mic_tx_c.blocking_send(a.to_vec()).is_err() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            }
-            // drain available
-            let mut chunk = Vec::with_capacity(1024);
-            while let Some(s) = mic_cons.try_pop() {
-                chunk.push(s);
-            }
-            if chunk.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
-            let mono = downmix_to_mono(&chunk, in_ch);
-            match resampler.process(&mono) {
-                Ok(out) => accum.extend(out),
-                Err(e) => { tracing::error!("resample: {}", e); }
-            }
-            // emit 160-sample frames
-            while accum.len() >= 160 {
-                let frame: Vec<f32> = accum.drain(..160).collect();
-                let mut pcm = [0i16; 160];
-                for (i, s) in frame.iter().enumerate() {
-                    let v = (s * 32767.0).clamp(-32768.0, 32767.0);
-                    pcm[i] = v as i16;
-                }
-                let mut alaw = [0u8; 160];
-                codec::encode_pcm_to_alaw(&pcm, &mut alaw);
-                if mic_tx_c.blocking_send(alaw.to_vec()).is_err() {
-                    return;
-                }
+        while let Ok(frame) = pcma_rx.recv() {
+            if mic_tx_c.blocking_send(frame).is_err() {
+                return;
             }
         }
     });
 
-    // Processing thread for speaker: receive PCMA frames -> decode -> resample up -> push spk_prod
-    let out_r = out_rate;
-    let out_ch = out_channels;
+    // Speaker thread: receive PCMA frames from network -> decode -> push to 8kHz queue (and record)
+    let spk_rec_controls = controls.clone();
+    let denoiser_spk = Arc::clone(&denoiser);
     std::thread::spawn(move || {
-        // resampler 8000 -> out_rate
-        let mut resampler = match StreamResampler::new(8000, out_r) {
-            Ok(r) => r,
-            Err(e) => { tracing::error!("resampler: {}", e); return; }
-        };
         while let Some(frame) = spk_rx.blocking_recv() {
+            let n = frame.len().min(160);
             let mut pcm = [0i16; 160];
-            codec::decode_alaw_to_pcm(&frame, &mut pcm);
-            let mut f32s: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
-            // upsample
-            match resampler.process(&f32s) {
-                Ok(out) => {
-                    // convert mono -> out channels
-                    for s in out {
-                        for _ in 0..out_ch {
-                            let _ = spk_prod.try_push(s);
-                        }
-                        // Actually need interleave: push s for each channel consecutively
-                    }
+            codec::decode_alaw_to_pcm(&frame[..n], &mut pcm[..n]);
+            if let Ok(guard) = spk_rec_controls.spk_recorder.lock() {
+                if let Some(rec) = guard.as_ref() {
+                    recorder::write_shared(rec, &pcm[..n]);
                 }
-                Err(e) => tracing::error!("resample: {}", e),
             }
-            // Fix channel interleaving: redo properly below is impossible here; restructure:
+            // Feed the far-end signal to the AEC as its reference. This is the
+            // audio the remote party is sending, i.e. what will come out of the
+            // speaker and leak back into the microphone.
+            let render: Vec<f32> = pcm[..n].iter().map(|&s| s as f32 / 32768.0).collect();
+            if spk_rec_controls.echo_cancel() {
+                let mut ns = denoiser_spk.lock().unwrap();
+                ns.set_echo_cancel(true);
+                ns.feed_render(&render);
+            }
+            let mut q = spk_queue.lock().unwrap();
+            // Cap queue at ~200ms (1600 samples) to bound latency
+            while q.len() + n > 1600 {
+                q.pop_front();
+            }
+            for s in render {
+                q.push_back(s);
+            }
         }
     });
-
-    // The above speaker thread has a bug in channel handling. Replace with corrected version is not possible inline; instead redo:
-    // We'll instead not start a broken thread; but we already spawned. To avoid, let's instead handle channel conversion before push.
-    // Since thread already spawned with buggy logic, leave as-is? No. Let's not spawn second thread here; instead do it properly by rewriting.
 
     Ok(AudioHandles {
         _input_stream: in_stream,
         _output_stream: out_stream,
         mic_rate: in_rate,
         spk_rate: out_rate,
+        mic_name: resolved_mic_name,
+        spk_name: resolved_spk_name,
     })
 }

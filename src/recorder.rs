@@ -1,0 +1,143 @@
+//! Minimal WAV writer for recording received (speaker) audio to disk.
+//!
+//! Writes 16-bit little-endian PCM. The header is written up front with a zero
+//! data length and patched on [`WavRecorder::finish`] so the file is always a
+//! valid WAV even if the process is asked to stop mid-stream.
+
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// A recorder that can be shared between the audio playback thread and the
+/// driver, so the driver can finalize (patch the WAV header + flush) at the end
+/// of a test regardless of how the audio stream is torn down.
+pub type SharedRecorder = Arc<Mutex<Option<WavRecorder>>>;
+
+pub fn shared(rec: WavRecorder) -> SharedRecorder {
+    Arc::new(Mutex::new(Some(rec)))
+}
+
+/// Lock the shared recorder and append samples. No-op if already finalized.
+pub fn write_shared(shared: &SharedRecorder, samples: &[i16]) {
+    if let Ok(mut guard) = shared.lock() {
+        if let Some(rec) = guard.as_mut() {
+            let _ = rec.write_samples(samples);
+        }
+    }
+}
+
+/// Finalize the recording (flush + patch header). Returns bytes written.
+pub fn finish_shared(shared: &SharedRecorder) -> Option<u32> {
+    let mut guard = shared.lock().ok()?;
+    let rec = guard.take()?;
+    let bytes = rec.bytes_written();
+    match rec.finish() {
+        Ok(_) => Some(bytes),
+        Err(e) => {
+            eprintln!("recorder: finish failed: {}", e);
+            Some(bytes)
+        }
+    }
+}
+
+pub struct WavRecorder {
+    w: BufWriter<File>,
+    data_bytes: u32,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl WavRecorder {
+    /// Create a new mono/stereo 16-bit WAV recorder.
+    pub fn create(path: &Path, sample_rate: u32, channels: u16) -> std::io::Result<Self> {
+        let file = File::create(path)?;
+        let mut w = BufWriter::new(file);
+        write_header(&mut w, 0, sample_rate, channels, 16)?;
+        Ok(Self {
+            w,
+            data_bytes: 0,
+            sample_rate,
+            channels,
+        })
+    }
+
+    /// Append interleaved i16 samples.
+    pub fn write_samples(&mut self, samples: &[i16]) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        self.w.write_all(&buf)?;
+        self.data_bytes = self.data_bytes.saturating_add(buf.len() as u32);
+        Ok(())
+    }
+
+    pub fn bytes_written(&self) -> u32 {
+        self.data_bytes
+    }
+
+    /// Flush data and patch the header with the final sizes.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.w.flush()?;
+        let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut w = BufWriter::new(f);
+        write_header(&mut w, self.data_bytes, self.sample_rate, self.channels, 16)?;
+        w.flush()?;
+        Ok(())
+    }
+}
+
+fn write_header<W: Write>(
+    w: &mut W,
+    data_bytes: u32,
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+) -> std::io::Result<()> {
+    let block_align = channels * bits / 8;
+    let byte_rate = sample_rate * block_align as u32;
+    let riff_size = 36 + data_bytes;
+
+    w.write_all(b"RIFF")?;
+    w.write_all(&riff_size.to_le_bytes())?;
+    w.write_all(b"WAVE")?;
+
+    w.write_all(b"fmt ")?;
+    w.write_all(&16u32.to_le_bytes())?; // fmt chunk size
+    w.write_all(&1u16.to_le_bytes())?; // PCM
+    w.write_all(&channels.to_le_bytes())?;
+    w.write_all(&sample_rate.to_le_bytes())?;
+    w.write_all(&byte_rate.to_le_bytes())?;
+    w.write_all(&block_align.to_le_bytes())?;
+    w.write_all(&bits.to_le_bytes())?;
+
+    w.write_all(b"data")?;
+    w.write_all(&data_bytes.to_le_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_valid_wav() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("wavtest-{}.wav", std::process::id()));
+        {
+            let mut r = WavRecorder::create(&path, 8000, 1).unwrap();
+            r.write_samples(&[0i16, 100, -100, 32767, -32768]).unwrap();
+            r.finish().unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        // 44 byte header + 5 samples * 2 bytes
+        assert_eq!(bytes.len(), 44 + 10);
+        let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        assert_eq!(data_len, 10);
+        let _ = std::fs::remove_file(&path);
+    }
+}
