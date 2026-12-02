@@ -22,6 +22,7 @@ pub struct ComeBackPhoneApp {
     pub recording: bool,
     pub spk_rec: Option<SharedRecorder>,
     pub mic_rec: Option<SharedRecorder>,
+    pub mix_rec: Option<SharedRecorder>,
     pub last_rec_dir: Option<String>,
 }
 
@@ -62,6 +63,7 @@ impl ComeBackPhoneApp {
             recording: false,
             spk_rec: None,
             mic_rec: None,
+            mix_rec: None,
             last_rec_dir: None,
         }
     }
@@ -75,12 +77,37 @@ impl ComeBackPhoneApp {
             .unwrap_or_default()
             .as_secs();
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        let mut st = self.rt.block_on(self.state.lock());
+        let record_mix = st.config.record_mix;
+        st.config.record_enabled = true;
+        let _ = st.config.save();
+
+        if record_mix {
+            let mix_path = base.join(format!("rec-{}-mix.wav", ts));
+            match WavRecorder::create(&mix_path, 8000, 1) {
+                Ok(mr) => {
+                    let m_shared = recorder::shared(mr);
+                    if let Ok(mut g) = self.audio_controls.mix_recorder.lock() {
+                        *g = Some(m_shared.clone());
+                    }
+                    self.mix_rec = Some(m_shared);
+                    self.recording = true;
+                    self.last_rec_dir = Some(
+                        mix_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    );
+                    st.log(format!("recording started (mix): {}", mix_path.display()));
+                }
+                Err(e) => {
+                    st.log(format!("recording failed: {}", e));
+                }
+            }
+            return;
+        }
+
         let spk_path = base.join(format!("rec-{}-spk.wav", ts));
         let mic_path = base.join(format!("rec-{}-mic.wav", ts));
 
-        let mut st = self.rt.block_on(self.state.lock());
-        st.config.record_enabled = true;
-        let _ = st.config.save();
         match (
             WavRecorder::create(&spk_path, 8000, 1),
             WavRecorder::create(&mic_path, 8000, 1),
@@ -118,7 +145,7 @@ impl ComeBackPhoneApp {
         self.finish_recording(true);
     }
 
-    /// Finalize both WAV files. `clear_persisted` controls whether the
+    /// Finalize WAV files. `clear_persisted` controls whether the
     /// "record on startup" preference is turned off (true for an explicit user
     /// stop, false when merely shutting down so it is restored next launch).
     fn finish_recording(&mut self, clear_persisted: bool) {
@@ -131,19 +158,27 @@ impl ComeBackPhoneApp {
         if let Ok(mut g) = self.audio_controls.mic_recorder.lock() {
             *g = None;
         }
-        let sb = self.spk_rec.take().and_then(|r| recorder::finish_shared(&r)).unwrap_or(0);
-        let mb = self.mic_rec.take().and_then(|r| recorder::finish_shared(&r)).unwrap_or(0);
+        if let Ok(mut g) = self.audio_controls.mix_recorder.lock() {
+            *g = None;
+        }
+        let sb = self.spk_rec.take().and_then(|r| recorder::finish_shared(&r));
+        let mb = self.mic_rec.take().and_then(|r| recorder::finish_shared(&r));
+        let xb = self.mix_rec.take().and_then(|r| recorder::finish_shared(&r));
         self.recording = false;
         let mut st = self.rt.block_on(self.state.lock());
         if clear_persisted {
             st.config.record_enabled = false;
             let _ = st.config.save();
         }
-        st.log(format!(
-            "recording stopped (spk {:.1}s, mic {:.1}s)",
-            sb as f64 / 16000.0,
-            mb as f64 / 16000.0
-        ));
+        if let Some(bytes) = xb {
+            st.log(format!("recording stopped (mix {:.1}s)", bytes as f64 / 16000.0));
+        } else {
+            st.log(format!(
+                "recording stopped (spk {:.1}s, mic {:.1}s)",
+                sb.unwrap_or(0) as f64 / 16000.0,
+                mb.unwrap_or(0) as f64 / 16000.0
+            ));
+        }
     }
 }
 
@@ -159,6 +194,7 @@ impl Drop for ComeBackPhoneApp {
 impl eframe::App for ComeBackPhoneApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // drain events
+        let mut stop_rec_now = false;
         while let Ok(ev) = self.event_rx.try_recv() {
             let mut st = self.rt.block_on(self.state.lock());
             match ev {
@@ -169,6 +205,9 @@ impl eframe::App for ComeBackPhoneApp {
                     }
                     if matches!(s, CallStatus::Ended | CallStatus::Ready) {
                         st.call_start = None;
+                    }
+                    if matches!(s, CallStatus::Ended) && st.config.stop_record_on_hangup && self.recording {
+                        stop_rec_now = true;
                     }
                     st.call_status = s;
                 }
@@ -184,6 +223,9 @@ impl eframe::App for ComeBackPhoneApp {
                     st.spk_level = s;
                 }
             }
+        }
+        if stop_rec_now {
+            self.stop_recording();
         }
 
         // Update live audio levels from AudioControls

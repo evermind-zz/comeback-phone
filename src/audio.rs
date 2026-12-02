@@ -23,6 +23,7 @@ pub struct AudioControls {
     echo_cancel: Arc<AtomicBool>,
     pub spk_recorder: Arc<Mutex<Option<SharedRecorder>>>,
     pub mic_recorder: Arc<Mutex<Option<SharedRecorder>>>,
+    pub mix_recorder: Arc<Mutex<Option<SharedRecorder>>>,
 }
 
 impl AudioControls {
@@ -38,6 +39,7 @@ impl AudioControls {
             echo_cancel: Arc::new(AtomicBool::new(true)),
             spk_recorder: Arc::new(Mutex::new(None)),
             mic_recorder: Arc::new(Mutex::new(None)),
+            mix_recorder: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -255,6 +257,12 @@ pub fn start(
     let spk_queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
     let spk_queue_cb = Arc::clone(&spk_queue);
 
+    // 8kHz mono i16 queue for sample-accurate speaker/mix recording, drained in
+    // lockstep with the 20ms (160-sample) mic frames (padded with silence when
+    // no speaker audio is arriving yet).
+    let spk_rec_queue: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
+    let spk_rec_queue_mic = Arc::clone(&spk_rec_queue);
+
     // Resampler state for mic callback (in_rate -> 8kHz mono)
     let resampler = Arc::new(Mutex::new(CallbackResampler::new(in_rate, 8000)));
     let resampler_cb = Arc::clone(&resampler);
@@ -312,9 +320,30 @@ pub fn start(
                         let v = (s * 32767.0).clamp(-32768.0, 32767.0);
                         pcm[i] = v as i16;
                     }
+                    let mut spk_pcm = [0i16; 160];
+                    if let Ok(mut rq) = spk_rec_queue_mic.lock() {
+                        for s in spk_pcm.iter_mut() {
+                            *s = rq.pop_front().unwrap_or(0);
+                        }
+                    }
                     if let Ok(guard) = mic_controls.mic_recorder.lock() {
                         if let Some(rec) = guard.as_ref() {
                             recorder::write_shared(rec, &pcm);
+                        }
+                    }
+                    if let Ok(guard) = mic_controls.spk_recorder.lock() {
+                        if let Some(rec) = guard.as_ref() {
+                            recorder::write_shared(rec, &spk_pcm);
+                        }
+                    }
+                    if let Ok(guard) = mic_controls.mix_recorder.lock() {
+                        if let Some(rec) = guard.as_ref() {
+                            let mut mix = [0i16; 160];
+                            for i in 0..160 {
+                                let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
+                                mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                            }
+                            recorder::write_shared(rec, &mix);
                         }
                     }
                     let mut alaw = [0u8; 160];
@@ -374,9 +403,12 @@ pub fn start(
             let n = frame.len().min(160);
             let mut pcm = [0i16; 160];
             codec::decode_alaw_to_pcm(&frame[..n], &mut pcm[..n]);
-            if let Ok(guard) = spk_rec_controls.spk_recorder.lock() {
-                if let Some(rec) = guard.as_ref() {
-                    recorder::write_shared(rec, &pcm[..n]);
+            if let Ok(mut rq) = spk_rec_queue.lock() {
+                while rq.len() + n > 1600 {
+                    rq.pop_front();
+                }
+                for &s in &pcm[..n] {
+                    rq.push_back(s);
                 }
             }
             // Feed the far-end signal to the AEC as its reference. This is the

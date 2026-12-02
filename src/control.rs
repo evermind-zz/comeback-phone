@@ -11,6 +11,7 @@ pub enum ControlCmd {
     Hangup,
     Hold,
     Resume,
+    SendDtmf(String),
     GetStatus,
     GetCallState,
     RequestAudioSession,

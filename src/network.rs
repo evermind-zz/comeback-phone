@@ -361,6 +361,14 @@ pub async fn run(
                                                 let m = CtrlMessage { command: "resume".into(), ..Default::default() };
                                                 let _ = wr_sess.write_all(&encode(&m)).await;
                                             }
+                                            ControlCmd::SendDtmf(digits) => {
+                                                let m = CtrlMessage {
+                                                    command: "sndcode".into(),
+                                                    params: serde_json::Value::String(digits),
+                                                    ..Default::default()
+                                                };
+                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                            }
                                             ControlCmd::GetStatus => {
                                                 let m = CtrlMessage { command: "get_status".into(), ..Default::default() };
                                                 let _ = wr_sess.write_all(&encode(&m)).await;
@@ -420,6 +428,7 @@ pub async fn run(
                                     ControlCmd::Hangup => { let _ = cmd_tx_sess.send(ControlCmd::Hangup).await; }
                                     ControlCmd::Hold => { let _ = cmd_tx_sess.send(ControlCmd::Hold).await; }
                                     ControlCmd::Resume => { let _ = cmd_tx_sess.send(ControlCmd::Resume).await; }
+                                    ControlCmd::SendDtmf(d) => { let _ = cmd_tx_sess.send(ControlCmd::SendDtmf(d)).await; }
                                     ControlCmd::GetStatus => { let _ = cmd_tx_sess.send(ControlCmd::GetStatus).await; }
                                     ControlCmd::GetCallState => { let _ = cmd_tx_sess.send(ControlCmd::GetCallState).await; }
                                     ControlCmd::RequestAudioSession => { let _ = cmd_tx_sess.send(ControlCmd::RequestAudioSession).await; }

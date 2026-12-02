@@ -49,6 +49,12 @@ pub struct AppConfig {
     /// Whether recording was active when the app was last closed.
     #[serde(default)]
     pub record_enabled: bool,
+    /// Mix speaker and microphone into a single WAV file when recording.
+    #[serde(default)]
+    pub record_mix: bool,
+    /// Automatically stop recording when a call hangs up / ends.
+    #[serde(default)]
+    pub stop_record_on_hangup: bool,
 }
 
 impl Default for AppConfig {
@@ -67,6 +73,8 @@ impl Default for AppConfig {
             noise_strength: default_noise_strength(),
             echo_cancel: true,
             record_enabled: false,
+            record_mix: false,
+            stop_record_on_hangup: false,
         }
     }
 }

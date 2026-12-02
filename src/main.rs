@@ -6,7 +6,6 @@ use comeback_phone::network;
 use comeback_phone::state::AppState;
 use clap::Parser;
 use crossbeam_channel::unbounded;
-use std::io::{self, BufRead};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -73,6 +72,10 @@ struct Cli {
     #[arg(long)]
     record_mic: Option<String>,
 
+    /// Record mixed speaker + microphone audio to a single WAV file (8 kHz mono)
+    #[arg(long)]
+    record_mix: Option<String>,
+
     /// Headless: run for N seconds, then hang up and exit (non-interactive)
     #[arg(long)]
     run_secs: Option<u64>,
@@ -138,7 +141,14 @@ fn main() {
     }
 
     if cli.headless {
-        run_headless(config, cli.dial, cli.record, cli.record_mic, cli.run_secs);
+        run_headless(
+            config,
+            cli.dial,
+            cli.record,
+            cli.record_mic,
+            cli.record_mix,
+            cli.run_secs,
+        );
     } else {
         run_gui(config);
     }
@@ -177,6 +187,7 @@ fn run_headless(
     auto_dial: Option<String>,
     record_spk: Option<String>,
     record_mic: Option<String>,
+    record_mix: Option<String>,
     run_secs: Option<u64>,
 ) {
     use comeback_phone::state::{CallStatus, ConnStatus};
@@ -246,6 +257,28 @@ fn run_headless(
             }
             Err(e) => {
                 eprintln!("record-mic: cannot create {}: {}", path, e);
+                return;
+            }
+        },
+        None => None,
+    };
+
+    // Optional mix recorder (speaker + mic mixed into one WAV)
+    let mix_recorder = match &record_mix {
+        Some(path) => match comeback_phone::recorder::WavRecorder::create(
+            std::path::Path::new(path),
+            8000,
+            1,
+        ) {
+            Ok(r) => {
+                let s = comeback_phone::recorder::shared(r);
+                if let Ok(mut g) = controls.mix_recorder.lock() {
+                    *g = Some(s.clone());
+                }
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("record-mix: cannot create {}: {}", path, e);
                 return;
             }
         },
@@ -343,7 +376,25 @@ fn run_headless(
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     } else {
-        println!("headless mode. commands: connect, disconnect, dial <num>, hangup, answer, hold, resume, mute, unmute, mic-vol <0..2>, spk-vol <0..2>, devices, status, quit");
+        let print_help = || {
+            println!("Commands:");
+            println!("  connect               Connect to baresip control server");
+            println!("  disconnect            Disconnect from baresip");
+            println!("  dial <number>         Place a call");
+            println!("  dtmf <digits>         Send DTMF tones during a call (0-9, *, #)");
+            println!("  hangup                End the current call");
+            println!("  answer                Answer an incoming call");
+            println!("  hold                  Put the current call on hold");
+            println!("  resume                Resume a held call");
+            println!("  mute / unmute         Mute or unmute the microphone");
+            println!("  mic-vol <0.0..2.0>    Set microphone gain");
+            println!("  spk-vol <0.0..2.0>    Set speaker gain");
+            println!("  devices               List available audio input/output devices");
+            println!("  status                Query current connection/call status");
+            println!("  help                  Show this help message");
+            println!("  quit / exit           Hang up and exit");
+        };
+        println!("headless mode. Type 'help' for commands (Up/Down for history).");
         let tx_events = cmd_tx.clone();
         let printer = std::thread::spawn(move || {
             let mut conn = ConnStatus::Disconnected;
@@ -379,15 +430,27 @@ fn run_headless(
             }
         });
 
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
+        let mut rl = rustyline::DefaultEditor::new().expect("line editor");
+        loop {
+            let line = match rl.readline("dialer> ") {
+                Ok(l) => l,
+                Err(
+                    rustyline::error::ReadlineError::Interrupted
+                    | rustyline::error::ReadlineError::Eof,
+                ) => {
+                    let _ = cmd_tx.send(ControlCmd::Shutdown);
+                    break;
+                }
+                Err(_) => break,
+            };
             let line = line.trim().to_string();
             if line.is_empty() {
                 continue;
             }
+            let _ = rl.add_history_entry(line.as_str());
             let parts: Vec<&str> = line.splitn(2, ' ').collect();
             match parts[0] {
+                "help" | "?" => print_help(),
                 "connect" => {
                     let _ = cmd_tx.send(ControlCmd::Connect);
                 }
@@ -399,6 +462,13 @@ fn run_headless(
                         println!("usage: dial <number>");
                     } else {
                         let _ = cmd_tx.send(ControlCmd::Dial(parts[1].to_string()));
+                    }
+                }
+                "dtmf" => {
+                    if parts.len() < 2 {
+                        println!("usage: dtmf <digits>");
+                    } else {
+                        let _ = cmd_tx.send(ControlCmd::SendDtmf(parts[1].to_string()));
                     }
                 }
                 "hangup" => {
@@ -454,7 +524,7 @@ fn run_headless(
                     let _ = cmd_tx.send(ControlCmd::Shutdown);
                     break;
                 }
-                other => println!("unknown command: {}", other),
+                other => println!("unknown command: {} (type 'help' for commands)", other),
             }
         }
         drop(printer);
@@ -479,6 +549,15 @@ fn run_headless(
         if let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
             println!(
                 "STATUS: mic recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
+                bytes,
+                bytes as f64 / 16000.0
+            );
+        }
+    }
+    if let Some(rec) = &mix_recorder {
+        if let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
+            println!(
+                "STATUS: mix recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
                 bytes as f64 / 16000.0
             );

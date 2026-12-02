@@ -92,6 +92,18 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 ui.add(egui::TextEdit::singleline(&mut st.password).password(true));
             });
             ui.checkbox(&mut st.config.auto_connect, "Auto-connect on startup");
+            if ui
+                .checkbox(&mut st.config.record_mix, "Mix speaker + mic into one recording file")
+                .changed()
+            {
+                let _ = st.config.save();
+            }
+            if ui
+                .checkbox(&mut st.config.stop_record_on_hangup, "Stop recording on hangup")
+                .changed()
+            {
+                let _ = st.config.save();
+            }
 
             let mics = crate::audio_devices::input_devices();
             let spks = crate::audio_devices::output_devices();
@@ -217,11 +229,17 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         });
 
         let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
+        let send_dtmf = matches!(st.call_status, CallStatus::Connected);
         for row in keys.chunks(3) {
             ui.horizontal(|ui| {
                 for k in row {
                     if ui.add_sized([80.0, 44.0], egui::Button::new(*k)).clicked() {
-                        st.number_input.push_str(k);
+                        if send_dtmf {
+                            let _ = app.cmd_tx.send(ControlCmd::SendDtmf((*k).to_string()));
+                            st.log(format!("DTMF: {}", k));
+                        } else {
+                            st.number_input.push_str(k);
+                        }
                     }
                 }
             });
@@ -338,9 +356,9 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         }
 
         ui.separator();
-        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
             for l in &st.logs {
-                ui.small(l);
+                ui.label(egui::RichText::new(l).size(13.0));
             }
         });
 
