@@ -63,4 +63,4 @@
 #
 # A registrar-less account
 #<sip:alice@office>;regint=0
-<sip:REPLACE_WITH_USERNAME@192.168.178.1;transport=tcp>;auth_user=REPLACE_WITH_USERNAME;auth_pass=REPLACE_WITH_STRONG_PASSWORD;regint=3;transport=udp
+<sip:REPLACE_WITH_USERNAME@192.168.178.1;transport=udp>;auth_user=REPLACE_WITH_USERNAME;auth_pass=REPLACE_WITH_STRONG_PASSWORD;regint=30;audio_codecs=pcma;medianat=none

@@ -2,7 +2,7 @@
 # Adjust credentials/paths to your device.
 
 # --- Module loading ---
-#module_path   /usr/lib/baresip/modules
+module_path   ~/install/lib/baresip/modules
 module        stdio.so
 module        g711.so
 module        ctrl_tcp.so
@@ -11,6 +11,7 @@ module        stun.so
 module        ice.so
 module        uuid.so
 module        account.so
+module        menu.so
 
 # --- Audio (netaudio replaces local sound card) ---
 audio_player    netaudio
@@ -38,7 +39,7 @@ sip_transports  udp,tcp
 #<sip:REPLACE_WITH_USERNAME@192.168.178.1>;auth_user=REPLACE_WITH_USERNAME;auth_pass="REPLACE_WITH_STRONG_PASSWORD";regint=300;transport=udp
 
 # --- RTP (keep separate from netaudio port) ---
-rtp_ports  10000 20000
+rtp_ports  10000-20000
 
 # --- Logging ---
 log_level  debug
