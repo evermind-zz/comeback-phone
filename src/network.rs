@@ -1,12 +1,15 @@
 //! TCP control + UDP audio tasks with reconnection.
 
 use crate::control::{ControlCmd, ControlEvent};
-use crate::crypto::{decrypt_packet, encrypt_packet, ReplayWindow, SessionKeys};
-use crate::protocol::{decode_one, encode, CtrlMessage};
+use crate::crypto::{
+    decrypt_frame, decrypt_packet, derive_all_keys, encrypt_frame, encrypt_packet,
+    ReplayWindow, StrictSeq, SessionKeys, KEY_LEN, SESSION_ID_LEN,
+};
+use crate::protocol::{decode_one, decode_one_bytes, encode, encode_bytes, from_json, to_json, CtrlMessage};
 use crate::state::{CallStatus, SessionInfo, AppState};
+use parking_lot::Mutex as SyncMutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -17,6 +20,81 @@ use std::net::UdpSocket as StdUdpSocket;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const DEFAULT_UDP_PORT: u16 = 5000;
+
+/// Control-channel codec. Keys are derived from the password and the
+/// `session_id` received in the (plaintext) auth response. From then on every
+/// netstring payload is a ChaCha20-Poly1305 frame using the same header layout
+/// as the audio channel.
+struct CtrlCrypto {
+    enabled: bool,
+    ready: bool,
+    psk: Vec<u8>,
+    session_id: [u8; SESSION_ID_LEN],
+    tx_key: [u8; KEY_LEN],
+    rx_key: [u8; KEY_LEN],
+    tx_seq: u64,
+    rx_seq: StrictSeq,
+}
+
+impl CtrlCrypto {
+    fn new(enabled: bool, psk: Vec<u8>) -> Self {
+        Self {
+            enabled,
+            ready: false,
+            psk,
+            session_id: [0u8; SESSION_ID_LEN],
+            tx_key: [0u8; KEY_LEN],
+            rx_key: [0u8; KEY_LEN],
+            tx_seq: 0,
+            rx_seq: StrictSeq::new(),
+        }
+    }
+
+    fn install_session(&mut self, session_id: [u8; SESSION_ID_LEN]) {
+        let keys = derive_all_keys(&self.psk, &session_id);
+        self.session_id = session_id;
+        self.tx_key = keys.ctrl_c2s;
+        self.rx_key = keys.ctrl_s2c;
+        self.tx_seq = 0;
+        self.rx_seq.reset();
+        self.ready = true;
+    }
+
+    fn seal(&mut self, msg: &CtrlMessage) -> Vec<u8> {
+        let json = to_json(msg);
+        let payload = if self.enabled && self.ready {
+            self.tx_seq += 1;
+            encrypt_frame(&self.tx_key, &self.session_id, self.tx_seq, 0, &json)
+        } else {
+            json
+        };
+        encode_bytes(&payload)
+    }
+
+    fn open(&mut self, payload: &[u8]) -> Option<CtrlMessage> {
+        let json = if self.enabled && self.ready {
+            let (seq, _ts, pt) = decrypt_frame(&self.rx_key, &self.session_id, payload).ok()?;
+            if !self.rx_seq.accept(seq) {
+                tracing::debug!("net: control replay rejected: seq={}", seq);
+                return None;
+            }
+            pt
+        } else {
+            payload.to_vec()
+        };
+        from_json(&json)
+    }
+}
+
+async fn send_ctrl<W: AsyncWriteExt + Unpin>(
+    wr: &mut W,
+    crypto: &SyncMutex<CtrlCrypto>,
+    msg: &CtrlMessage,
+) -> std::io::Result<()> {
+    let bytes = crypto.lock().seal(msg);
+    wr.write_all(&bytes).await
+}
 
 pub async fn run(
     mut cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
@@ -69,7 +147,7 @@ pub async fn run(
                                 Ok((_seq, _ts, payload)) => {
                                     let _ = spk_pcma_tx_udp.send(payload.to_vec()).await;
                                 }
-                                Err(_) => {}
+                                Err(e) => tracing::debug!("net: udp decrypt failed: {}", e),
                             }
                         }
                     }
@@ -78,6 +156,7 @@ pub async fn run(
                     // Check current value without waiting for change
                     if let Some(sess) = session_rx_udp.borrow().as_ref() {
                         session_opt = Some(sess.clone());
+                        tracing::debug!("net: udp session installed");
                     }
                 }
             }
@@ -159,11 +238,22 @@ pub async fn run(
         let mut attempt = 0;
         'conn: loop {
             attempt += 1;
-            let (host, tcp_port, udp_port, password) = {
+            let (host, tcp_port, udp_port, password, aead_enabled) = {
                 let st = state.lock().await;
                 tracing::debug!("net: password len={}", st.password.len());
-                (st.config.server_host.clone(), st.config.tcp_port, st.config.udp_port, st.password.clone())
+                (
+                    st.config.server_host.clone(),
+                    st.config.tcp_port,
+                    st.config.udp_port,
+                    st.password.clone(),
+                    st.config.ctrl_tcp_aead,
+                )
             };
+            let _ = udp_port; // audio port comes from the session response
+            let crypto = Arc::new(SyncMutex::new(CtrlCrypto::new(
+                aead_enabled,
+                password.as_bytes().to_vec(),
+            )));
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connecting));
 
             let addr = format!("{}:{}", host, tcp_port);
@@ -191,7 +281,22 @@ pub async fn run(
                                 tracing::debug!("net: auth response raw: {}", String::from_utf8_lossy(&buf[..n]));
                                 if let Some((msg, _)) = decode_one(&buf[..n]) {
                                     tracing::debug!("net: auth decoded: ok={:?}, status={:?}", msg.ok, msg.status);
-                                    msg.ok == Some(true) || msg.status.as_deref() == Some("ok")
+                                    let ok = msg.ok == Some(true) || msg.status.as_deref() == Some("ok");
+                                    // In AEAD mode the server includes the fresh session_id in
+                                    // the plaintext auth response. It is the seed for all four
+                                    // derived channel keys.
+                                    if ok && aead_enabled {
+                                        if let Some(sid_hex) = &msg.session_id {
+                                            if let Ok(sid_bytes) = hex_decode(sid_hex) {
+                                                if sid_bytes.len() == SESSION_ID_LEN {
+                                                    let mut sid = [0u8; SESSION_ID_LEN];
+                                                    sid.copy_from_slice(&sid_bytes);
+                                                    crypto.lock().install_session(sid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ok && (!aead_enabled || crypto.lock().ready)
                                 } else { false }
                             }
                             _ => false,
@@ -215,7 +320,7 @@ pub async fn run(
                             command: "get_audio_session".into(),
                             ..Default::default()
                         };
-                        let _ = wr.write_all(&encode(&req)).await;
+                        let _ = send_ctrl(&mut wr, &crypto, &req).await;
                         tracing::debug!("net: get_audio_session sent");
 
                         // Resynchronise call state (in case a call is already active,
@@ -224,12 +329,13 @@ pub async fn run(
                             command: "get_call_state".into(),
                             ..Default::default()
                         };
-                        let _ = wr.write_all(&encode(&state_req)).await;
+                        let _ = send_ctrl(&mut wr, &crypto, &state_req).await;
                         tracing::debug!("net: get_call_state sent");
 
                         // Task 1: TCP read loop (per connection)
                         let event_tx_tcp = event_tx.clone();
                         let tcp_msg_tx_tcp = tcp_msg_tx_sess.clone();
+                        let crypto_tcp = crypto.clone();
                         let (tcp_closed_tx, mut tcp_closed_rx) = tokio::sync::oneshot::channel::<()>();
                         let mut rd_tcp = rd;
                         tokio::spawn(async move {
@@ -244,8 +350,18 @@ pub async fn run(
                                     }
                                     Ok(n) => {
                                         read_buf.extend_from_slice(&tmp[..n]);
-                                        while let Some((msg, consumed)) = decode_one(&read_buf) {
+                                        loop {
+                                            let (payload, consumed) = match decode_one_bytes(&read_buf) {
+                                                Some((p, c)) => (p.to_vec(), c),
+                                                None => break,
+                                            };
                                             read_buf.drain(..consumed);
+                                            // Netstring framing stays untouched; only the payload
+                                            // is decrypted when AEAD mode is active.
+                                            let Some(msg) = crypto_tcp.lock().open(&payload) else {
+                                                tracing::debug!("net: tcp read: dropped undecryptable frame");
+                                                continue;
+                                            };
                                             tracing::debug!("net: tcp read: decoded cmd={} event={:?} type={:?} ok={:?}", msg.command, msg.event, msg.event_type, msg.ok);
                                             // Forward session messages to session task
                                             if msg.session_id.is_some() {
@@ -282,47 +398,60 @@ pub async fn run(
                         let mut wr_sess = wr;
                         let session_tx_sess = session_tx.clone();
                         let mut session_rx_sess = session_rx.clone();
+                        let crypto_sess = crypto.clone();
                         tokio::spawn(async move {
-                            let mut replay = ReplayWindow::new();
                             let mut session_opt: Option<SessionInfo> = None;
                             loop {
                                 tokio::select! {
                                     // Process session messages from TCP
                                     Some(msg) = tcp_msg_rx_sess.recv() => {
                                         tracing::debug!("net: session mgr: got session msg");
-                                        if msg.session_id.is_some() {
-                                            if let Some(sid_hex) = &msg.session_id {
-                                                if let Some(tx) = &msg.session_key_tx {
-                                                    if let Some(rx) = &msg.session_key_rx {
-                                                        if let (Ok(sid_bytes), Ok(tx_bytes), Ok(rx_bytes)) =
-                                                            (hex_decode(sid_hex), hex_decode(tx), hex_decode(rx))
-                                                        {
-                                                            if sid_bytes.len() == 16 && tx_bytes.len() == 32 && rx_bytes.len() == 32 {
-                                                                let mut sid = [0u8; 16];
-                                                                sid.copy_from_slice(&sid_bytes);
-                                                                let mut tk = [0u8; 32];
-                                                                tk.copy_from_slice(&tx_bytes);
-                                                                let mut rk = [0u8; 32];
-                                                                rk.copy_from_slice(&rx_bytes);
-                                                                let host = state_sess.lock().await.config.server_host.clone();
-                                                                let port = msg.udp_port.unwrap_or(5000);
-                                                                let sess = SessionInfo {
-                                                                    session_id: sid,
-                                                                    keys: SessionKeys {
-                                                                        session_id: sid,
-                                                                        tx_key: tk,
-                                                                        rx_key: rk,
-                                                                    },
-                                                                    server_udp_port: port,
-                                                                    server_host: host,
-                                                                };
-                                                                session_opt = Some(sess.clone());
-                                                                let _ = session_tx_sess.send(Some(sess.clone()));
-                                                                let _ = event_tx_sess.send(ControlEvent::Session(sess));
-                                                                tracing::debug!("net: session mgr: session stored");
+                                        if let Some(sid_hex) = &msg.session_id {
+                                            if let Ok(sid_bytes) = hex_decode(sid_hex) {
+                                                if sid_bytes.len() == SESSION_ID_LEN {
+                                                    let mut sid = [0u8; SESSION_ID_LEN];
+                                                    sid.copy_from_slice(&sid_bytes);
+                                                    let port = msg.udp_port.unwrap_or(DEFAULT_UDP_PORT);
+                                                    let host = state_sess.lock().await.config.server_host.clone();
+                                                    // AEAD mode derives audio keys locally; legacy mode
+                                                    // still uses the hex keys supplied by the server.
+                                                    let (tx_key, rx_key) = {
+                                                        let c = crypto_sess.lock();
+                                                        if c.enabled {
+                                                            let dk = derive_all_keys(&c.psk, &sid);
+                                                            (dk.audio_c2s, dk.audio_s2c)
+                                                        } else {
+                                                            let tk = msg.session_key_tx.as_ref()
+                                                                .and_then(|v| hex_decode(v).ok());
+                                                            let rk = msg.session_key_rx.as_ref()
+                                                                .and_then(|v| hex_decode(v).ok());
+                                                            match (tk, rk) {
+                                                                (Some(t), Some(r))
+                                                                    if t.len() == KEY_LEN && r.len() == KEY_LEN => {
+                                                                    let mut tk = [0u8; KEY_LEN];
+                                                                    tk.copy_from_slice(&t);
+                                                                    let mut rk = [0u8; KEY_LEN];
+                                                                    rk.copy_from_slice(&r);
+                                                                    (tk, rk)
+                                                                }
+                                                                _ => continue,
                                                             }
                                                         }
-                                                    }
+                                                    };
+                                                    let sess = SessionInfo {
+                                                        session_id: sid,
+                                                        keys: SessionKeys {
+                                                            session_id: sid,
+                                                            tx_key,
+                                                            rx_key,
+                                                        },
+                                                        server_udp_port: port,
+                                                        server_host: host,
+                                                    };
+                                                    session_opt = Some(sess.clone());
+                                                    let _ = session_tx_sess.send(Some(sess.clone()));
+                                                    let _ = event_tx_sess.send(ControlEvent::Session(sess));
+                                                    tracing::debug!("net: session mgr: session stored");
                                                 }
                                             }
                                         }
@@ -342,24 +471,24 @@ pub async fn run(
                                                     params: serde_json::Value::String(n),
                                                     ..Default::default()
                                                 };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Answer => {
                                                 // Baresip's accept-incoming-call command is "accept"
                                                 let m = CtrlMessage { command: "accept".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Hangup => {
                                                 let m = CtrlMessage { command: "hangup".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Hold => {
                                                 let m = CtrlMessage { command: "hold".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Resume => {
                                                 let m = CtrlMessage { command: "resume".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::SendDtmf(digits) => {
                                                 let m = CtrlMessage {
@@ -367,19 +496,19 @@ pub async fn run(
                                                     params: serde_json::Value::String(digits),
                                                     ..Default::default()
                                                 };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::GetStatus => {
                                                 let m = CtrlMessage { command: "get_status".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::GetCallState => {
                                                 let m = CtrlMessage { command: "get_call_state".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::RequestAudioSession => {
                                                 let m = CtrlMessage { command: "get_audio_session".into(), ..Default::default() };
-                                                let _ = wr_sess.write_all(&encode(&m)).await;
+                                                let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             _ => {}
                                         }

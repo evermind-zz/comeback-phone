@@ -56,32 +56,49 @@ impl CtrlMessage {
     }
 }
 
-/// Encode a message as a netstring.
-pub fn encode(msg: &CtrlMessage) -> Vec<u8> {
-    let json = serde_json::to_string(msg).unwrap_or_default();
-    let bytes = json.as_bytes();
-    let mut out = format!("{}:", bytes.len()).into_bytes();
-    out.extend_from_slice(bytes);
+/// Serialize a control message to JSON bytes (without netstring framing).
+pub fn to_json(msg: &CtrlMessage) -> Vec<u8> {
+    serde_json::to_vec(msg).unwrap_or_default()
+}
+
+/// Parse control message JSON bytes (without netstring framing).
+pub fn from_json(data: &[u8]) -> Option<CtrlMessage> {
+    serde_json::from_slice(data).ok()
+}
+
+/// Encode arbitrary bytes as a netstring.
+pub fn encode_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut out = format!("{}:", payload.len()).into_bytes();
+    out.extend_from_slice(payload);
     out.push(b',');
     out
 }
 
-/// Try to decode one netstring message from buf. Returns (msg, consumed bytes) if complete.
-pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
-    // find colon
+/// Decode one netstring into its raw payload bytes.
+pub fn decode_one_bytes(buf: &[u8]) -> Option<(&[u8], usize)> {
     let colon = buf.iter().position(|&b| b == b':')?;
     let len_str = std::str::from_utf8(&buf[..colon]).ok()?;
     let len: usize = len_str.parse().ok()?;
-    let total = colon + 1 + len + 1; // colon, payload, trailing comma
+    let total = colon + 1 + len + 1; // digits, colon, payload, comma
     if buf.len() < total {
         return None;
     }
     if buf[colon + 1 + len] != b',' {
         return None;
     }
-    let payload = &buf[colon + 1..colon + 1 + len];
-    let msg: CtrlMessage = serde_json::from_slice(payload).ok()?;
-    Some((msg, total))
+    Some((&buf[colon + 1..colon + 1 + len], total))
+}
+
+/// Encode a message as a netstring.
+pub fn encode(msg: &CtrlMessage) -> Vec<u8> {
+    encode_bytes(&to_json(msg))
+}
+
+/// Try to decode one netstring message from buf. Returns (msg, consumed bytes) if complete.
+pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
+    let (payload, consumed) = decode_one_bytes(buf)?;
+    let msg = from_json(payload)?;
+    Some((msg, consumed))
 }
 
 #[cfg(test)]

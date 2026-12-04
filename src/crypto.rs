@@ -1,23 +1,79 @@
-//! Packet format and AEAD crypto for UDP audio.
+//! Wire format and AEAD crypto shared by the control and audio channels.
+//!
+//! Both channels use the same binary frame:
+//!
+//! ```text
+//! [version:1][session_id:16][seq:8 BE][ts:8 BE][ciphertext][tag:16]
+//! ```
+//!
+//! On TCP this frame is carried as the payload of a netstring, so the existing
+//! netstring parser is unchanged. On UDP the frame is sent as the whole datagram.
+//!
+//! Keys are never transmitted. They are derived from the shared password (PSK)
+//! and the 16-byte `session_id` with HKDF-SHA256, one key per channel/direction,
+//! so a fresh `session_id` allows `seq` to safely restart at 1.
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
-use std::collections::VecDeque;
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 pub const VERSION: u8 = 1;
 pub const SESSION_ID_LEN: usize = 16;
 pub const SEQ_LEN: usize = 8;
 pub const TS_LEN: usize = 8;
 pub const TAG_LEN: usize = 16;
+pub const KEY_LEN: usize = 32;
+pub const NONCE_LEN: usize = 12;
+pub const HEADER_LEN: usize = 1 + SESSION_ID_LEN + SEQ_LEN + TS_LEN;
 pub const AUDIO_PAYLOAD: usize = 160;
+
+/// HKDF `info` labels. Keep in sync with `include/crypto_frame.h` in the
+/// Baresip fork. Each label yields an independent 256-bit key.
+pub const LABEL_CTRL_C2S: &[u8] = b"ctrl_c2s";
+pub const LABEL_CTRL_S2C: &[u8] = b"ctrl_s2c";
+pub const LABEL_AUDIO_C2S: &[u8] = b"audio_c2s";
+pub const LABEL_AUDIO_S2C: &[u8] = b"audio_s2c";
 
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
     pub session_id: [u8; SESSION_ID_LEN],
-    pub tx_key: [u8; 32],
-    pub rx_key: [u8; 32],
+    /// Client -> server key.
+    pub tx_key: [u8; KEY_LEN],
+    /// Server -> client key.
+    pub rx_key: [u8; KEY_LEN],
+}
+
+/// Derive one 256-bit key from the password and a session id.
+pub fn derive_key(psk: &[u8], session_id: &[u8; SESSION_ID_LEN], label: &[u8]) -> [u8; KEY_LEN] {
+    let hk = Hkdf::<Sha256>::new(Some(session_id), psk);
+    let mut out = [0u8; KEY_LEN];
+    hk.expand(label, &mut out)
+        .expect("HKDF output length is fixed at 32 bytes");
+    out
+}
+
+/// Derive all four channel keys at once.
+pub fn derive_all_keys(
+    psk: &[u8],
+    session_id: &[u8; SESSION_ID_LEN],
+) -> DerivedKeys {
+    DerivedKeys {
+        ctrl_c2s: derive_key(psk, session_id, LABEL_CTRL_C2S),
+        ctrl_s2c: derive_key(psk, session_id, LABEL_CTRL_S2C),
+        audio_c2s: derive_key(psk, session_id, LABEL_AUDIO_C2S),
+        audio_s2c: derive_key(psk, session_id, LABEL_AUDIO_S2C),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedKeys {
+    pub ctrl_c2s: [u8; KEY_LEN],
+    pub ctrl_s2c: [u8; KEY_LEN],
+    pub audio_c2s: [u8; KEY_LEN],
+    pub audio_s2c: [u8; KEY_LEN],
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,7 +92,7 @@ pub enum CryptoError {
     Duplicate,
 }
 
-/// Replay protection window (128 packets).
+/// Replay protection window (128 packets) for the unordered UDP channel.
 pub struct ReplayWindow {
     highest: Option<u64>,
     bitmap: u128,
@@ -56,7 +112,7 @@ impl ReplayWindow {
             }
             Some(h) if seq > h => {
                 let shift = (seq - h) as usize;
-                if shift >= 128 {
+                if shift >= u128::BITS as usize {
                     self.bitmap = 1;
                 } else {
                     self.bitmap <<= shift;
@@ -67,7 +123,7 @@ impl ReplayWindow {
             }
             Some(h) => {
                 let diff = (h - seq) as usize;
-                if diff >= 128 {
+                if diff >= u128::BITS as usize {
                     return false;
                 }
                 if self.bitmap & (1u128 << diff) != 0 {
@@ -84,39 +140,76 @@ impl ReplayWindow {
     }
 }
 
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Strict sequence tracker for the ordered TCP control channel.
+#[derive(Debug, Default)]
+pub struct StrictSeq {
+    last: u64,
+}
+
+impl StrictSeq {
+    pub fn new() -> Self {
+        Self { last: 0 }
+    }
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if seq <= self.last {
+            return false;
+        }
+        self.last = seq;
+        true
+    }
+    pub fn reset(&mut self) {
+        self.last = 0;
+    }
+}
+
 fn nonce_from_seq(seq: u64) -> Nonce {
-    let mut n = [0u8; 12];
-    n[..8].copy_from_slice(&seq.to_be_bytes());
-    // remaining 4 bytes zero
+    let mut n = [0u8; NONCE_LEN];
+    n[..SEQ_LEN].copy_from_slice(&seq.to_be_bytes());
+    // remaining 4 bytes stay zero
     Nonce::from_slice(&n).clone()
 }
 
-pub fn encrypt_packet(keys: &SessionKeys, seq: u64, timestamp: u64, payload: &[u8; AUDIO_PAYLOAD]) -> Vec<u8> {
-    let mut header = Vec::with_capacity(1 + SESSION_ID_LEN + SEQ_LEN + TS_LEN);
+fn build_header(session_id: &[u8; SESSION_ID_LEN], seq: u64, ts: u64) -> Vec<u8> {
+    let mut header = Vec::with_capacity(HEADER_LEN);
     header.push(VERSION);
-    header.extend_from_slice(&keys.session_id);
+    header.extend_from_slice(session_id);
     header.extend_from_slice(&seq.to_be_bytes());
-    header.extend_from_slice(&timestamp.to_be_bytes());
+    header.extend_from_slice(&ts.to_be_bytes());
+    header
+}
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&keys.tx_key).expect("key len");
+/// Encrypt an arbitrary-length payload with the common frame layout.
+pub fn encrypt_frame(
+    key: &[u8; KEY_LEN],
+    session_id: &[u8; SESSION_ID_LEN],
+    seq: u64,
+    ts: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let header = build_header(session_id, seq, ts);
+    let cipher = ChaCha20Poly1305::new_from_slice(key).expect("key length");
     let nonce = nonce_from_seq(seq);
     let ct = cipher
         .encrypt(&nonce, Payload { msg: payload, aad: &header })
-        .expect("encrypt");
-
+        .expect("encryption");
     let mut out = header;
-    out.extend_from_slice(&ct); // ct includes tag at end
+    out.extend_from_slice(&ct); // includes the 16-byte Poly1305 tag
     out
 }
 
-pub fn decrypt_packet(
-    keys: &SessionKeys,
+/// Decrypt a frame and return `(seq, timestamp, plaintext)`.
+pub fn decrypt_frame(
+    key: &[u8; KEY_LEN],
     expected_session: &[u8; SESSION_ID_LEN],
     data: &[u8],
-    replay: &mut ReplayWindow,
-) -> Result<(u64, u64, [u8; AUDIO_PAYLOAD]), CryptoError> {
-    let header_len = 1 + SESSION_ID_LEN + SEQ_LEN + TS_LEN;
-    if data.len() < header_len + TAG_LEN {
+) -> Result<(u64, u64, Vec<u8>), CryptoError> {
+    if data.len() < HEADER_LEN + TAG_LEN {
         return Err(CryptoError::TooShort);
     }
     if data[0] != VERSION {
@@ -124,33 +217,60 @@ pub fn decrypt_packet(
     }
     let mut sid = [0u8; SESSION_ID_LEN];
     sid.copy_from_slice(&data[1..1 + SESSION_ID_LEN]);
-    if sid != *expected_session {
+    if &sid != expected_session {
         return Err(CryptoError::SessionMismatch);
     }
-    let mut seq_bytes = [0u8; SEQ_LEN];
-    seq_bytes.copy_from_slice(&data[1 + SESSION_ID_LEN..1 + SESSION_ID_LEN + SEQ_LEN]);
-    let seq = u64::from_be_bytes(seq_bytes);
-    let mut ts_bytes = [0u8; TS_LEN];
-    ts_bytes.copy_from_slice(&data[1 + SESSION_ID_LEN + SEQ_LEN..header_len]);
-    let ts = u64::from_be_bytes(ts_bytes);
+    let seq = u64::from_be_bytes(
+        data[1 + SESSION_ID_LEN..1 + SESSION_ID_LEN + SEQ_LEN]
+            .try_into()
+            .unwrap(),
+    );
+    let ts = u64::from_be_bytes(
+        data[1 + SESSION_ID_LEN + SEQ_LEN..HEADER_LEN]
+            .try_into()
+            .unwrap(),
+    );
 
+    let cipher = ChaCha20Poly1305::new_from_slice(key).expect("key length");
+    let nonce = nonce_from_seq(seq);
+    let pt = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &data[HEADER_LEN..],
+                aad: &data[..HEADER_LEN],
+            },
+        )
+        .map_err(|_| CryptoError::DecryptFailed)?;
+    Ok((seq, ts, pt))
+}
+
+/// Audio-only convenience wrapper around [`encrypt_frame`].
+pub fn encrypt_packet(
+    keys: &SessionKeys,
+    seq: u64,
+    timestamp: u64,
+    payload: &[u8; AUDIO_PAYLOAD],
+) -> Vec<u8> {
+    encrypt_frame(&keys.tx_key, &keys.session_id, seq, timestamp, payload)
+}
+
+/// Audio-only convenience wrapper around [`decrypt_frame`] with replay window.
+pub fn decrypt_packet(
+    keys: &SessionKeys,
+    expected_session: &[u8; SESSION_ID_LEN],
+    data: &[u8],
+    replay: &mut ReplayWindow,
+) -> Result<(u64, u64, [u8; AUDIO_PAYLOAD]), CryptoError> {
+    let (seq, ts, pt) = decrypt_frame(&keys.rx_key, expected_session, data)?;
     if !replay.accept(seq) {
         return Err(CryptoError::Replay);
     }
-
-    let ct = &data[header_len..];
-    let cipher = ChaCha20Poly1305::new_from_slice(&keys.rx_key).expect("key len");
-    let nonce = nonce_from_seq(seq);
-    let pt = cipher
-        .decrypt(&nonce, Payload { msg: ct, aad: &data[..header_len] })
-        .map_err(|_| CryptoError::DecryptFailed)?;
-
     if pt.len() != AUDIO_PAYLOAD {
         return Err(CryptoError::TooShort);
     }
     let mut payload = [0u8; AUDIO_PAYLOAD];
     payload.copy_from_slice(&pt);
-
     Ok((seq, ts, payload))
 }
 
@@ -160,22 +280,19 @@ mod tests {
 
     fn keys() -> SessionKeys {
         SessionKeys {
-            session_id: [7u8; 16],
-            tx_key: [1u8; 32],
-            rx_key: [2u8; 32],
+            session_id: [7u8; SESSION_ID_LEN],
+            tx_key: [1u8; KEY_LEN],
+            rx_key: [2u8; KEY_LEN],
         }
     }
 
     #[test]
     fn roundtrip() {
         let k = keys();
-        let payload = [42u8; 160];
+        let payload = [42u8; AUDIO_PAYLOAD];
         let pkt = encrypt_packet(&k, 5, 1000, &payload);
-        // decrypt uses rx_key; but keys.tx_key != rx_key. Use separate keys for rx. Simulate by making rx==tx? 
-        // For test, set rx_key = tx_key
         let mut k2 = k.clone();
         k2.rx_key = k.tx_key;
-        k2.session_id = k.session_id;
         let mut replay = ReplayWindow::new();
         let (seq, ts, pt) = decrypt_packet(&k2, &k.session_id, &pkt, &mut replay).unwrap();
         assert_eq!(seq, 5);
@@ -187,11 +304,9 @@ mod tests {
     fn replay_rejected() {
         let mut k = keys();
         k.rx_key = k.tx_key;
-        let payload = [1u8; 160];
-        let pkt = encrypt_packet(&k, 5, 1, &payload);
+        let pkt = encrypt_packet(&k, 5, 1, &[1u8; AUDIO_PAYLOAD]);
         let mut replay = ReplayWindow::new();
         assert!(decrypt_packet(&k, &k.session_id, &pkt, &mut replay).is_ok());
-        // duplicate
         assert!(decrypt_packet(&k, &k.session_id, &pkt, &mut replay).is_err());
     }
 
@@ -199,10 +314,50 @@ mod tests {
     fn bad_tag() {
         let mut k = keys();
         k.rx_key = k.tx_key;
-        let payload = [1u8; 160];
-        let mut pkt = encrypt_packet(&k, 5, 1, &payload);
+        let mut pkt = encrypt_packet(&k, 5, 1, &[1u8; AUDIO_PAYLOAD]);
         pkt[50] ^= 1;
         let mut replay = ReplayWindow::new();
         assert!(decrypt_packet(&k, &k.session_id, &pkt, &mut replay).is_err());
+    }
+
+    #[test]
+    fn variable_length_frame_roundtrip() {
+        let sid = [9u8; SESSION_ID_LEN];
+        let key = [3u8; KEY_LEN];
+        let msg = b"{\"command\":\"dial\",\"params\":\"**601\"}";
+        let frame = encrypt_frame(&key, &sid, 1, 0, msg);
+        assert_eq!(frame.len(), HEADER_LEN + msg.len() + TAG_LEN);
+        let (seq, ts, pt) = decrypt_frame(&key, &sid, &frame).unwrap();
+        assert_eq!(seq, 1);
+        assert_eq!(ts, 0);
+        assert_eq!(pt, msg);
+    }
+
+    #[test]
+    fn key_derivation_is_label_and_session_specific() {
+        let psk = b"REPLACE_WITH_STRONG_PASSWORD";
+        let sid = [4u8; SESSION_ID_LEN];
+        let a = derive_key(psk, &sid, LABEL_CTRL_C2S);
+        let b = derive_key(psk, &sid, LABEL_CTRL_S2C);
+        let c = derive_key(psk, &sid, LABEL_AUDIO_C2S);
+        let d = derive_key(psk, &sid, LABEL_AUDIO_S2C);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, d);
+        assert_ne!(c, d);
+        let d2 = derive_all_keys(psk, &sid);
+        assert_eq!(d2.ctrl_c2s, a);
+        assert_eq!(d2.audio_s2c, d);
+    }
+
+    #[test]
+    fn strict_seq_rules() {
+        let mut s = StrictSeq::new();
+        assert!(s.accept(1));
+        assert!(s.accept(2));
+        assert!(!s.accept(2));
+        assert!(!s.accept(1));
+        s.reset();
+        assert!(s.accept(1));
     }
 }
