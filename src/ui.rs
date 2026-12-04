@@ -93,6 +93,15 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
             });
             ui.checkbox(&mut st.config.auto_connect, "Auto-connect on startup");
             if ui
+                .checkbox(
+                    &mut st.config.ctrl_tcp_aead,
+                    "Encrypt control channel (ctrl_tcp_aead)",
+                )
+                .changed()
+            {
+                let _ = st.config.save();
+            }
+            if ui
                 .checkbox(&mut st.config.record_mix, "Mix speaker + mic into one recording file")
                 .changed()
             {

@@ -14,8 +14,8 @@ See separate repo [https://github.com/evermind-zz/baresip]
 
 | Channel | Protocol & Port | Encryption | Notes |
 |---|---|---|---|
-| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **Unencrypted** (netstring JSON) | Password-authenticated (`auth` must be first message). **Must run over VPN** (e.g. WireGuard/Tailscale). |
-| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Per-session 256-bit TX/RX keys + 128-bit `session_id` negotiated via `get_audio_session` over TCP. Header is AAD; 64-bit sequence number prevents replay. |
+| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | Password-authenticated (`auth` must be first). VPN still recommended. See "Unified AEAD framing" below. |
+| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the password, never sent over the wire. Header is AAD; 64-bit sequence number prevents replay. |
 | **Baresip ↔ SIP PBX/Provider** | SIP (UDP/TCP `5060`) + RTP | Depends on PBX (unencrypted UDP/RTP by default on LAN) | Handled directly by Baresip; `netaudio_port` must stay outside Baresip's RTP port range. |
 
 ### Control message example
@@ -32,6 +32,37 @@ Netstring framed: `<len>:{json},`.
 [version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext:160][tag:16]
 ```
 Nonce = `seq` (8 bytes BE) + 4 zero bytes. AAD = header (`version` + `session_id` + `seq` + `timestamp`).
+
+### Unified AEAD framing (`ctrl_tcp_aead`)
+
+Both channels now use the **same binary frame**. On TCP the frame is simply the
+netstring payload, so Baresip's netstring parser and framing are unchanged:
+
+```
+<len>:[version:1][session_id:16][seq:8 BE][ts:8 BE][ciphertext = JSON][tag:16],
+```
+
+On UDP the frame is the whole datagram with a fixed 160-byte ciphertext.
+AAD is the 33-byte header in both cases.
+
+Four independent 256-bit keys are derived from the configured password and a
+fresh 16-byte `session_id` using HKDF-SHA256 with labels `ctrl_c2s`,
+`ctrl_s2c`, `audio_c2s`, `audio_s2c` (C: libsodium `crypto_kdf_hkdf_sha256_*`,
+Rust: `hkdf`/`sha2`). **No key is ever transmitted.** A new session id on every
+connection lets `seq` restart safely; TCP requires strictly increasing
+sequence numbers, UDP uses a 128-packet replay window.
+
+Setup — both sides must agree:
+
+- Baresip: `ctrl_tcp_aead yes` in the baresip config.
+- ComeBack-Phone: `ctrl_tcp_aead = true` in `config.toml`, the **Encrypt control channel**
+  checkbox in Settings, or `--ctrl-aead` on the CLI.
+- Legacy plaintext mode remains available by leaving the option disabled on both
+  sides. During migration the two ends must be switched together.
+
+The Baresip implementation lives in `modules/ctrl_tcp/ctrl_tcp.c` and
+`modules/netaudio/netaudio.c`; the shared C constants/helpers are in
+`include/crypto_frame.h`, and the Rust equivalents in `comeback-phone/src/crypto.rs`.
 
 ## Build (client)
 

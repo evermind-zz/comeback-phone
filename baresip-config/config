@@ -21,6 +21,10 @@ audio_alert     none
 # --- Control (TCP) ---
 ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass   REPLACE_WITH_STRONG_PASSWORD
+# Encrypt the netstring payloads with ChaCha20-Poly1305. Keys are derived from
+# ctrl_tcp_pass and the session id, never sent over the wire. Must match the
+# comeback-phone's ctrl_tcp_aead setting (GUI checkbox / --ctrl-aead).
+ctrl_tcp_aead   yes
 
 # --- netaudio (UDP audio to the Rust dialer) ---
 # Must be outside the Baresip RTP port range (e.g. 10000-20000)

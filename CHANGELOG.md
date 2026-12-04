@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+- Unified AEAD framing for control and audio: the netstring payload on TCP is
+  now the same `[version][session_id][seq][ts][ciphertext][tag]` frame used for
+  UDP audio, so the netstring parser itself is unchanged.
+- Added `ctrl_tcp_aead` on both sides. Keys for control (both directions) and
+  audio (both directions) are derived from the password and a fresh session id
+  with HKDF-SHA256 and are never transmitted. TCP uses strictly increasing
+  sequence numbers; UDP uses a replay window and re-latches the peer on every
+  authenticated packet.
+
 ## 0.2.0
 
 ### Dialer

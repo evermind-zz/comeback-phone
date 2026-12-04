@@ -34,6 +34,10 @@ pub struct AppConfig {
     #[serde(default = "default_volume")]
     pub spk_volume: f32,
     pub ui_dark: bool,
+    /// Encrypt and authenticate the TCP control channel with ChaCha20-Poly1305.
+    /// Both the comeback-phone and Baresip must agree on this setting.
+    #[serde(default)]
+    pub ctrl_tcp_aead: bool,
     /// Automatically connect to the server on startup.
     #[serde(default = "default_true")]
     pub auto_connect: bool,
@@ -68,6 +72,7 @@ impl Default for AppConfig {
             mic_volume: 1.0,
             spk_volume: 1.0,
             ui_dark: true,
+            ctrl_tcp_aead: false,
             auto_connect: true,
             noise_cancel: true,
             noise_strength: default_noise_strength(),

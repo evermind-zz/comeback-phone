@@ -24,6 +24,10 @@ struct Cli {
     #[arg(long)]
     debug: bool,
 
+    /// Enable AEAD encryption of the TCP control channel
+    #[arg(long)]
+    ctrl_aead: bool,
+
     /// Disable automatic connection on startup
     #[arg(long)]
     no_auto_connect: bool,
@@ -117,6 +121,9 @@ fn main() {
     }
     if cli.no_auto_connect {
         config.auto_connect = false;
+    }
+    if cli.ctrl_aead {
+        config.ctrl_tcp_aead = true;
     }
     if let Some(m) = cli.mic {
         config.mic_device = Some(m);
