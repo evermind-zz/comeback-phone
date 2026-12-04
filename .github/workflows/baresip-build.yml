@@ -1,0 +1,107 @@
+name: baresip-cross-build
+
+# Build the baresip fork (ctrl_tcp + netaudio) for all target architectures,
+# in dynamic and static variants. Point `baresip_repo` at your fork once it is
+# published; the default is a placeholder.
+on:
+  workflow_dispatch:
+    inputs:
+      baresip_repo:
+        description: 'Baresip fork repository URL (placeholder - replace)'
+        required: false
+        default: 'https://github.com/OWNER/baresip.git'
+      baresip_ref:
+        description: 'Branch/tag to build'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+env:
+  BARESIP_REPO_URL: ${{ inputs.baresip_repo || 'https://github.com/OWNER/baresip.git' }}
+  BARESIP_REPO_REF: ${{ inputs.baresip_ref || 'main' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-linux-gnu,   cc: gcc,                          arch: x86_64 }
+          - { target: i686-linux-gnu,     cc: i686-linux-gnu-gcc,           arch: i686 }
+          - { target: aarch64-linux-gnu,  cc: aarch64-linux-gnu-gcc,        arch: aarch64 }
+          - { target: arm-linux-gnueabihf,cc: arm-linux-gnueabihf-gcc,      arch: armv7hf }
+          - { target: mips-linux-gnu,     cc: mips-linux-gnu-gcc,           arch: mips_be }
+          - { target: mipsel-linux-gnu,   cc: mipsel-linux-gnu-gcc,         arch: mipsel_le }
+        variant: [dynamic, static]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchains and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git curl ca-certificates \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            gcc-i686-linux-gnu libc6-dev-i386-cross \
+            gcc-mips-linux-gnu libc6-dev-mips-cross \
+            gcc-mipsel-linux-gnu libc6-dev-mipsel-cross
+
+      - name: Clone the baresip fork
+        run: |
+          git clone --depth 1 --branch "$BARESIP_REPO_REF" "$BARESIP_REPO_URL" baresip
+          git -C baresip rev-parse HEAD > baresip-commit.txt
+
+      - name: Build dependencies for ${{ matrix.arch }} (${{ matrix.variant }})
+        working-directory: ${{ github.workspace }}
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_TARGET: ${{ matrix.cc }}
+          VARIANT: ${{ matrix.variant }}
+        run: bash scripts/build-baresip-deps.sh
+
+      - name: Build baresip for ${{ matrix.arch }} (${{ matrix.variant }})
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_TARGET: ${{ matrix.cc }}
+          VARIANT: ${{ matrix.variant }}
+        run: bash scripts/build-baresip.sh
+
+      - name: Smoke-test x86_64 dynamic build
+        if: matrix.arch == 'x86_64' && matrix.variant == 'dynamic'
+        run: |
+          set -e
+          export LD_LIBRARY_PATH="$PWD/out/x86_64-dynamic/lib:$LD_LIBRARY_PATH"
+          mkdir -p /tmp/baresip-smoke
+          cp baresip-config/config baresip-config/accounts /tmp/baresip-smoke/
+          sed -i 's|module_path .*|module_path  '"$PWD"'/out/x86_64-dynamic/lib/baresip/modules|' /tmp/baresip-smoke/config
+          sed -i 's|ctrl_tcp_pass .*|ctrl_tcp_pass smoke-test-password|' /tmp/baresip-smoke/config
+          ./out/x86_64-dynamic/bin/baresip -f /tmp/baresip-smoke > /tmp/baresip-smoke/log 2>&1 &
+          BPID=$!
+          for i in $(seq 1 30); do
+            if grep -q "baresip is ready" /tmp/baresip-smoke/log; then break; fi
+            sleep 1
+          done
+          grep -q "baresip is ready" /tmp/baresip-smoke/log
+          grep -qi "ctrl_tcp" /tmp/baresip-smoke/log || true
+          ss -lnt | grep -q ':4444' || { echo "ctrl_tcp port 4444 not listening"; cat /tmp/baresip-smoke/log; exit 1; }
+          ss -lnu | grep -q ':5000' || { echo "netaudio port 5000 not bound"; cat /tmp/baresip-smoke/log; exit 1; }
+          kill -9 $BPID || true
+
+      - name: Package artifact
+        run: |
+          set -e
+          NAME="baresip-${{ matrix.arch }}-${{ matrix.variant }}"
+          mkdir -p dist
+          tar -czf "dist/${NAME}.tar.gz" -C out "${{ matrix.arch }}-${{ matrix.variant }}"
+          cp baresip-commit.txt "dist/${NAME}-commit.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baresip-${{ matrix.arch }}-${{ matrix.variant }}
+          path: dist/*
+          retention-days: 30
