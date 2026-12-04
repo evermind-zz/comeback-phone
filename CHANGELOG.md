@@ -12,6 +12,10 @@
   are derived from the X25519 secret and a fresh session id with HKDF-SHA256.
   TCP uses strictly increasing sequence numbers; UDP uses a replay window and
   re-latches the peer on every authenticated packet.
+- Fixed the G.711 A-law encoder/decoder on both sides: the hand-rolled version
+  biased negative samples and reconstructed at the wrong quantisation edge,
+  which distorted quiet far-end audio (round-trip SNR ~23 dB). Both now use
+  the standard Sun/ITU-T algorithm (~37-39 dB).
 - Use a long, strong control password: it also keys the handshake authentication
   and is therefore subject to offline guessing if a handshake is captured.
 
