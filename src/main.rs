@@ -68,6 +68,10 @@ struct Cli {
     #[arg(long)]
     no_agc: bool,
 
+    /// Disable the VAD-driven silence gate
+    #[arg(long)]
+    no_silence_gate: bool,
+
     /// Noise cancellation strength (0.0 - 1.0, default 1.0)
     #[arg(long)]
     noise_strength: Option<f32>,
@@ -157,6 +161,9 @@ fn main() {
     if cli.no_agc {
         config.agc = false;
     }
+    if cli.no_silence_gate {
+        config.silence_gate = false;
+    }
     if let Some(v) = cli.noise_strength {
         config.noise_strength = v.clamp(0.0, 1.0);
     }
@@ -227,6 +234,7 @@ fn run_headless(
     let noise_strength = state_inner.config.noise_strength;
     let echo_cancel = state_inner.config.echo_cancel;
     let agc = state_inner.config.agc;
+    let silence_gate = state_inner.config.silence_gate;
 
     let state = Arc::new(tokio::sync::Mutex::new(state_inner));
     let (cmd_tx, cmd_rx) = unbounded();
@@ -240,7 +248,8 @@ fn run_headless(
     let controls = AudioControls::new(mute.clone(), mic_vol, spk_vol)
         .with_noise_cancel(noise_cancel, noise_strength)
         .with_echo_cancel(echo_cancel)
-        .with_agc(agc);
+        .with_agc(agc)
+        .with_silence_gate(silence_gate);
 
     // Optional speaker recorder
     let spk_recorder = match &record_spk {

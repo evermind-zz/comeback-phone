@@ -22,6 +22,7 @@ pub struct AudioControls {
     noise_strength: Arc<AtomicU32>,
     echo_cancel: Arc<AtomicBool>,
     agc: Arc<AtomicBool>,
+    silence_gate: Arc<AtomicBool>,
     pub spk_recorder: Arc<Mutex<Option<SharedRecorder>>>,
     pub mic_recorder: Arc<Mutex<Option<SharedRecorder>>>,
     pub mix_recorder: Arc<Mutex<Option<SharedRecorder>>>,
@@ -39,6 +40,7 @@ impl AudioControls {
             noise_strength: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             echo_cancel: Arc::new(AtomicBool::new(true)),
             agc: Arc::new(AtomicBool::new(false)),
+            silence_gate: Arc::new(AtomicBool::new(true)),
             spk_recorder: Arc::new(Mutex::new(None)),
             mic_recorder: Arc::new(Mutex::new(None)),
             mix_recorder: Arc::new(Mutex::new(None)),
@@ -76,6 +78,19 @@ impl AudioControls {
 
     pub fn agc(&self) -> bool {
         self.agc.load(Ordering::Relaxed)
+    }
+
+    pub fn with_silence_gate(mut self, enabled: bool) -> Self {
+        self.silence_gate.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_silence_gate(&self, enabled: bool) {
+        self.silence_gate.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn silence_gate(&self) -> bool {
+        self.silence_gate.load(Ordering::Relaxed)
     }
 
     pub fn set_noise_cancel(&self, enabled: bool) {
@@ -319,10 +334,11 @@ pub fn start(
                 let noise = mic_controls.noise_cancel();
                 let echo = mic_controls.echo_cancel();
                 let agc = mic_controls.agc();
-                let cleaned = if noise || echo || agc {
+                let gate = mic_controls.silence_gate();
+                let cleaned = if noise || echo || agc || gate {
                     let strength = mic_controls.noise_strength();
                     let mut ns = denoiser_cb.lock().unwrap();
-                    ns.process(&resampled, noise, strength, echo, agc)
+                    ns.process(&resampled, noise, strength, echo, agc, gate)
                 } else {
                     resampled
                 };

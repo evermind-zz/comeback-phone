@@ -18,10 +18,67 @@ use sonora::config::{
     NoiseSuppression, NoiseSuppressionLevel,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
+use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
+use sonora_simd::detect_backend;
 use std::collections::VecDeque;
 
 /// One WebRTC processing frame: 10 ms at 8 kHz.
 const FRAME: usize = 80;
+
+// Silence gate tuning. VAD runs on 10 ms frames; keep the gate open briefly
+// after the last speech frame and fade out slowly to avoid chopping words.
+const VAD_THRESHOLD: f32 = 0.5;
+const GATE_HOLD_FRAMES: u32 = 30; // 300 ms
+const GATE_RELEASE_STEP: f32 = 1.0 / 15.0; // ~150 ms fade
+const GATE_SILENCE_GAIN: f32 = 0.003; // about -50 dB
+
+/// VAD-driven silence gate (downward expander).
+///
+/// Webrtc's RNN VAD (the one used by AGC2) decides whether a 10 ms frame is
+/// speech. Non-speech frames are attenuated with a hold period and a smooth
+/// release, so background noise between words is suppressed without clicks.
+struct SilenceGate {
+    vad: VoiceActivityDetectorWrapper,
+    hold: u32,
+    gain: f32,
+}
+
+impl SilenceGate {
+    fn new() -> Self {
+        Self {
+            vad: VoiceActivityDetectorWrapper::new(detect_backend(), 8000),
+            hold: 0,
+            gain: 1.0,
+        }
+    }
+
+    fn bypass(&mut self) {
+        self.hold = 0;
+        self.gain = 1.0;
+    }
+
+    fn apply(&mut self, frame: &mut [f32; FRAME]) {
+        let speech = self.vad.analyze(&frame[..]) >= VAD_THRESHOLD;
+        if speech {
+            self.hold = GATE_HOLD_FRAMES;
+        } else {
+            self.hold = self.hold.saturating_sub(1);
+        }
+        let target = if speech || self.hold > 0 {
+            1.0
+        } else {
+            GATE_SILENCE_GAIN
+        };
+        for s in frame.iter_mut() {
+            if self.gain < target {
+                self.gain = (self.gain + GATE_RELEASE_STEP).min(target);
+            } else {
+                self.gain = (self.gain - GATE_RELEASE_STEP).max(target);
+            }
+            *s *= self.gain;
+        }
+    }
+}
 
 /// Which WebRTC processing stages are enabled.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +86,7 @@ struct Stages {
     noise_suppression: bool,
     echo_canceller: bool,
     agc: bool,
+    silence_gate: bool,
     level: NoiseSuppressionLevel,
 }
 
@@ -37,6 +95,7 @@ pub struct NoiseSuppressor {
     in_buf: VecDeque<f32>,
     out_buf: VecDeque<f32>,
     render_buf: VecDeque<f32>,
+    gate: SilenceGate,
     stages: Stages,
 }
 
@@ -49,7 +108,8 @@ impl NoiseSuppressor {
         let stages = Stages {
             noise_suppression: true,
             echo_canceller: true,
-            agc: false,
+            agc: true,
+            silence_gate: true,
             level,
         };
         Self {
@@ -57,16 +117,25 @@ impl NoiseSuppressor {
             in_buf: VecDeque::with_capacity(FRAME * 4),
             out_buf: VecDeque::with_capacity(FRAME * 4),
             render_buf: VecDeque::with_capacity(FRAME * 4),
+            gate: SilenceGate::new(),
             stages,
         }
     }
 
     /// Update which stages run. Reconfigures the engine only on change.
-    fn configure(&mut self, noise: bool, strength: f32, echo: bool, agc: bool) {
+    fn configure(
+        &mut self,
+        noise: bool,
+        strength: f32,
+        echo: bool,
+        agc: bool,
+        silence_gate: bool,
+    ) {
         let stages = Stages {
             noise_suppression: noise,
             echo_canceller: echo,
             agc,
+            silence_gate,
             level: level_from_strength(strength),
         };
         if stages == self.stages {
@@ -76,6 +145,9 @@ impl NoiseSuppressor {
         self.apm.apply_config(engine_config(stages));
         if !echo {
             self.render_buf.clear();
+        }
+        if !silence_gate {
+            self.gate.bypass();
         }
     }
 
@@ -107,8 +179,9 @@ impl NoiseSuppressor {
         strength: f32,
         echo: bool,
         agc: bool,
+        silence_gate: bool,
     ) -> Vec<f32> {
-        self.configure(noise, strength, echo, agc);
+        self.configure(noise, strength, echo, agc, silence_gate);
         self.in_buf.extend(input.iter().copied());
 
         while self.in_buf.len() >= FRAME {
@@ -123,6 +196,9 @@ impl NoiseSuppressor {
                 // On any processing error, pass the input through untouched
                 // rather than dropping audio.
                 out = frame;
+            }
+            if self.stages.silence_gate {
+                self.gate.apply(&mut out);
             }
             self.out_buf.extend(out.iter().copied());
         }
@@ -186,7 +262,7 @@ mod tests {
     fn preserves_sample_count() {
         let mut ns = NoiseSuppressor::new();
         let input = vec![0.1f32; 8000];
-        let out = ns.process(&input, true, 1.0, true, false);
+        let out = ns.process(&input, true, 1.0, true, false, false);
         // Output is emitted in whole 80-sample frames.
         assert_eq!(out.len(), 8000);
     }
@@ -203,7 +279,7 @@ mod tests {
             } else {
                 0.0
             };
-            out.extend(ns.process(&[noise + speech], true, 1.0, true, false));
+            out.extend(ns.process(&[noise + speech], true, 1.0, true, false, false));
         }
         assert_eq!(out.len(), 16000);
         assert!(out.iter().all(|s| s.is_finite()));
@@ -221,7 +297,7 @@ mod tests {
         for n in 0..24000 {
             let t = n as f32 / 8000.0;
             let s = 0.05 * (2.0 * std::f32::consts::PI * 200.0 * t).sin();
-            let o = ns.process(&[s], true, 1.0, true, false);
+            let o = ns.process(&[s], true, 1.0, true, false, false);
             if n > 16000 {
                 // skip warm-up
                 sum_in += (s as f64).abs();
@@ -245,7 +321,7 @@ mod tests {
             let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
             let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
             ns.feed_render(&[far]);
-            out.extend(ns.process(&[near], true, 0.35, true, false));
+            out.extend(ns.process(&[near], true, 0.35, true, false, false));
         }
         assert_eq!(out.len(), 8000);
         assert!(out.iter().all(|s| s.is_finite()));
@@ -262,7 +338,7 @@ mod tests {
             let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
             let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
             ns.feed_render(&[far]);
-            out.extend(ns.process(&[near], false, 1.0, true, false));
+            out.extend(ns.process(&[near], false, 1.0, true, false, false));
         }
         assert_eq!(out.len(), 8000);
         assert!(out.iter().all(|s| s.is_finite()));
@@ -272,8 +348,42 @@ mod tests {
     fn all_stages_disabled_keeps_length() {
         let mut ns = NoiseSuppressor::new();
         let input = vec![0.1f32; 800];
-        let out = ns.process(&input, false, 0.35, false, false);
+        let out = ns.process(&input, false, 0.35, false, false, false);
         assert_eq!(out.len(), 800);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn silence_gate_attenuates_silence() {
+        // Noise-only input should be gated down after the VAD has settled.
+        let mut ns = NoiseSuppressor::new();
+        let mut sum_in = 0.0f64;
+        let mut sum_out = 0.0f64;
+        for n in 0..32000 {
+            let t = n as f32 / 8000.0;
+            let s = 0.02 * (2.0 * std::f32::consts::PI * 400.0 * t).sin();
+            let o = ns.process(&[s], false, 0.35, false, false, true);
+            if n > 16000 {
+                sum_in += (s as f64).abs();
+                sum_out += o.iter().map(|v| (*v as f64).abs()).sum::<f64>();
+            }
+        }
+        assert!(
+            sum_out < sum_in * 0.5,
+            "gate should attenuate silence: in={sum_in} out={sum_out}"
+        );
+    }
+
+    #[test]
+    fn silence_gate_keeps_output_finite() {
+        let mut ns = NoiseSuppressor::new();
+        let mut out = Vec::new();
+        for n in 0..16000 {
+            let t = n as f32 / 8000.0;
+            let s = 0.1 * (2.0 * std::f32::consts::PI * 800.0 * t).sin();
+            out.extend(ns.process(&[s], false, 0.35, false, false, true));
+        }
+        assert_eq!(out.len(), 16000);
         assert!(out.iter().all(|s| s.is_finite()));
     }
 
@@ -284,7 +394,7 @@ mod tests {
         for n in 0..16000 {
             let t = n as f32 / 8000.0;
             let s = 0.05 * (2.0 * std::f32::consts::PI * 800.0 * t).sin();
-            out.extend(ns.process(&[s], true, 0.35, false, true));
+            out.extend(ns.process(&[s], true, 0.35, false, true, false));
         }
         assert_eq!(out.len(), 16000);
         assert!(out.iter().all(|s| s.is_finite()));

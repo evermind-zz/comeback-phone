@@ -54,6 +54,9 @@ pub struct AppConfig {
     /// disabled if it lifts too much background noise.
     #[serde(default = "default_true_bool")]
     pub agc: bool,
+    /// VAD-driven silence gate (suppresses background noise between words).
+    #[serde(default = "default_true_bool")]
+    pub silence_gate: bool,
     /// Whether recording was active when the app was last closed.
     #[serde(default)]
     pub record_enabled: bool,
@@ -82,6 +85,7 @@ impl Default for AppConfig {
             noise_strength: default_noise_strength(),
             echo_cancel: true,
             agc: true,
+            silence_gate: true,
             record_enabled: false,
             record_mix: false,
             stop_record_on_hangup: false,

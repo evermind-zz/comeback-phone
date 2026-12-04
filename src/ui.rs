@@ -225,6 +225,15 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 app.audio_controls.set_agc(st.config.agc);
                 let _ = st.config.save();
             }
+            if ui
+                .checkbox(&mut st.config.silence_gate, "Silence gate")
+                .on_hover_text("Suppress background noise between words (WebRTC VAD)")
+                .changed()
+            {
+                app.audio_controls
+                    .set_silence_gate(st.config.silence_gate);
+                let _ = st.config.save();
+            }
         });
 
         ui.separator();
