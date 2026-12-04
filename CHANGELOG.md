@@ -13,8 +13,8 @@
   TCP uses strictly increasing sequence numbers; UDP uses a replay window and
   re-latches the peer on every authenticated packet.
 - Microphone DSP stages are now fully independent: noise suppression, echo
-  cancellation and optional AGC2 can each be toggled without disabling the
-  others. AGC2 is off by default (GUI checkbox / `--agc`).
+  cancellation and AGC2 can each be toggled without disabling the others.
+  AGC2 is enabled by default (GUI checkbox / `--no-agc` to disable).
 - Fixed the G.711 A-law encoder/decoder on both sides: the hand-rolled version
   biased negative samples and reconstructed at the wrong quantisation edge,
   which distorted quiet far-end audio (round-trip SNR ~23 dB). Both now use

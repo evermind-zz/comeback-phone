@@ -50,9 +50,9 @@ pub struct AppConfig {
     /// Acoustic echo cancellation (WebRTC AEC3, classic DSP).
     #[serde(default = "default_true_bool")]
     pub echo_cancel: bool,
-    /// Automatic gain control (WebRTC AGC2). Off by default: it can lift
-    /// background noise during silence.
-    #[serde(default)]
+    /// Automatic gain control (WebRTC AGC2). Enabled by default; can be
+    /// disabled if it lifts too much background noise.
+    #[serde(default = "default_true_bool")]
     pub agc: bool,
     /// Whether recording was active when the app was last closed.
     #[serde(default)]
@@ -81,7 +81,7 @@ impl Default for AppConfig {
             noise_cancel: true,
             noise_strength: default_noise_strength(),
             echo_cancel: true,
-            agc: false,
+            agc: true,
             record_enabled: false,
             record_mix: false,
             stop_record_on_hangup: false,

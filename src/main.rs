@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long)]
     agc: bool,
 
+    /// Disable automatic gain control (AGC2 is on by default)
+    #[arg(long)]
+    no_agc: bool,
+
     /// Noise cancellation strength (0.0 - 1.0, default 1.0)
     #[arg(long)]
     noise_strength: Option<f32>,
@@ -149,6 +153,9 @@ fn main() {
     }
     if cli.agc {
         config.agc = true;
+    }
+    if cli.no_agc {
+        config.agc = false;
     }
     if let Some(v) = cli.noise_strength {
         config.noise_strength = v.clamp(0.0, 1.0);
