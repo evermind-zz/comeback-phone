@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ComeBack Phone
+Comment=Native VoIP dialer for Baresip
+Exec=comeback-phone
+Icon=comeback-phone
+Terminal=false
+Categories=Network;Telephony;

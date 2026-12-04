@@ -81,6 +81,33 @@ ffmpeg -i rec-1796205199-mic.wav -ar 48000 rec-1796205199-mic-48k.wav
 
 The WAV files themselves are correct — `ffprobe` reports `8000 Hz, 1 channels, s16` with a duration matching wall-clock time.
 
+## CI / Releases
+
+`.github/workflows/ci.yml` builds and tests the dialer on Linux, macOS and Windows for every push/PR.
+
+`.github/workflows/release.yml` runs on a `v*` tag (or manually) and publishes:
+
+| Platform | Artifacts |
+|---|---|
+| Linux x86_64 | `.tar.gz`, universal `.deb` (Ubuntu 24.04/26.04, Debian 12/13), `.rpm` (Fedora/RHEL) |
+| Windows x86_64 | `.zip` |
+| macOS x86_64 + aarch64 | `.app.tar.gz` and `.dmg` |
+
+The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm/nfpm.yaml`.
+
+`.github/workflows/baresip-build.yml` cross-builds the Baresip fork. Set the `baresip_repo` input to your fork URL (the checked-in default is a placeholder) and `baresip_ref` to the branch/tag. It builds six architectures × two variants:
+
+| Target | Toolchain prefix | Notes |
+|---|---|---|
+| `x86_64` | native gcc | smoke-tested on CI |
+| `i686` | `i686-linux-gnu-gcc` | 32-bit x86 |
+| `aarch64` | `aarch64-linux-gnu-gcc` | 64-bit ARM |
+| `armv7hf` | `arm-linux-gnueabihf-gcc` | 32-bit ARM hard-float |
+| `mips_be` | `mips-linux-gnu-gcc` | big-endian MIPS (FRITZ!Box) |
+| `mipsel_le` | `mipsel-linux-gnu-gcc` | little-endian MIPS |
+
+Each variant is built `dynamic` (shared libs + module `.so` files) and `static` (single static binary). The build chain compiles zlib, libsodium, mbedTLS (instead of OpenSSL) and libre from source into a per-target sysroot, then builds baresip with only `ctrl_tcp`, `netaudio`, `g711`, `stdio`, `menu`, `account`, `stun`, `ice` and `uuid`.
+
 ## Testing status
 
 - Rust client: compiles and unit tests pass on Linux (audio backend verified via ALSA).

@@ -1,0 +1,13 @@
+[Unit]
+Description=ComeBack Phone (headless)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/comeback-phone --headless --no-auto-connect
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
