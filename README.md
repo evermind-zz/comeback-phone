@@ -69,6 +69,18 @@ Ensure `netaudio_port` is outside the Baresip RTP port range.
 - UDP 5000 (audio) — VPN interface only.
 - Preserve existing Docker chains; do not flush.
 
+## Recording format
+
+Recordings (`rec-<timestamp>-spk.wav`, `-mic.wav`, `-mix.wav`) are **8 kHz mono 16-bit PCM**, matching the G.711 A-law call path. Speaker and microphone are written from the same 20 ms clock, so the files are sample-aligned and have identical length; silence is padded when no far-end audio has arrived yet.
+
+A few players ignore the WAV `sample_rate` field and render the file at their fixed device rate, making 8 kHz audio sound ~6x too fast. If that happens, up-convert first:
+
+```
+ffmpeg -i rec-1796205199-mic.wav -ar 48000 rec-1796205199-mic-48k.wav
+```
+
+The WAV files themselves are correct — `ffprobe` reports `8000 Hz, 1 channels, s16` with a duration matching wall-clock time.
+
 ## Testing status
 
 - Rust client: compiles and unit tests pass on Linux (audio backend verified via ALSA).

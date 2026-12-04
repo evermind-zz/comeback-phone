@@ -35,7 +35,7 @@ pub fn finish_shared(shared: &SharedRecorder) -> Option<u32> {
     match rec.finish() {
         Ok(_) => Some(bytes),
         Err(e) => {
-            eprintln!("recorder: finish failed: {}", e);
+            tracing::error!("recorder: finish failed: {}", e);
             Some(bytes)
         }
     }
@@ -138,6 +138,52 @@ mod tests {
         assert_eq!(bytes.len(), 44 + 10);
         let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
         assert_eq!(data_len, 10);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Recordings are always 8 kHz / mono / 16-bit PCM. Assert every header
+    /// field so a future change cannot silently emit a mislabelled WAV (which
+    /// makes some players render the audio at the wrong speed).
+    #[test]
+    fn header_is_8k_mono_16bit() {
+        let path = std::env::temp_dir().join(format!("wavhdr-{}.wav", std::process::id()));
+        {
+            let mut r = WavRecorder::create(&path, 8000, 1).unwrap();
+            r.write_samples(&[1i16, 2, 3]).unwrap();
+            r.finish().unwrap();
+        }
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[0..4], b"RIFF");
+        assert_eq!(&b[8..12], b"WAVE");
+        assert_eq!(&b[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(b[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(b[22..24].try_into().unwrap()), 1); // mono
+        assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 8000);
+        assert_eq!(u32::from_le_bytes(b[28..32].try_into().unwrap()), 16000);
+        assert_eq!(u16::from_le_bytes(b[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(b[34..36].try_into().unwrap()), 16);
+        assert_eq!(&b[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36 + 6);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Finalizing a recorder that never received samples must still produce a
+    /// structurally valid (empty) WAV, not a truncated header.
+    #[test]
+    fn zero_samples_finish_is_valid_wav() {
+        let path = std::env::temp_dir().join(format!("wavempty-{}.wav", std::process::id()));
+        {
+            let r = WavRecorder::create(&path, 8000, 1).unwrap();
+            r.finish().unwrap();
+        }
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(b.len(), 44);
+        assert_eq!(&b[0..4], b"RIFF");
+        assert_eq!(&b[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36);
         let _ = std::fs::remove_file(&path);
     }
 }
