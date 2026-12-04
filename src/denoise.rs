@@ -31,6 +31,8 @@ const VAD_THRESHOLD: f32 = 0.5;
 const GATE_HOLD_FRAMES: u32 = 30; // 300 ms
 const GATE_RELEASE_STEP: f32 = 1.0 / 15.0; // ~150 ms fade
 const GATE_SILENCE_GAIN: f32 = 0.003; // about -50 dB
+/// Sonora's RNN VAD expects samples in the int16 range, not normalised ±1.
+const VAD_SCALE: f32 = 32768.0;
 
 /// VAD-driven silence gate (downward expander).
 ///
@@ -58,7 +60,11 @@ impl SilenceGate {
     }
 
     fn apply(&mut self, frame: &mut [f32; FRAME]) {
-        let speech = self.vad.analyze(&frame[..]) >= VAD_THRESHOLD;
+        let mut vad_frame = [0.0f32; FRAME];
+        for (dst, src) in vad_frame.iter_mut().zip(frame.iter()) {
+            *dst = *src * VAD_SCALE;
+        }
+        let speech = self.vad.analyze(&vad_frame) >= VAD_THRESHOLD;
         if speech {
             self.hold = GATE_HOLD_FRAMES;
         } else {
@@ -359,9 +365,11 @@ mod tests {
         let mut ns = NoiseSuppressor::new();
         let mut sum_in = 0.0f64;
         let mut sum_out = 0.0f64;
+        let mut rng = 0x1234_5678u32;
         for n in 0..32000 {
-            let t = n as f32 / 8000.0;
-            let s = 0.02 * (2.0 * std::f32::consts::PI * 400.0 * t).sin();
+            // Deterministic white-ish noise (the VAD is meant to reject this).
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let s = ((rng >> 16) as f32 / 32768.0 - 1.0) * 0.02;
             let o = ns.process(&[s], false, 0.35, false, false, true);
             if n > 16000 {
                 sum_in += (s as f64).abs();
