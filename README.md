@@ -45,12 +45,25 @@ netstring payload, so Baresip's netstring parser and framing are unchanged:
 On UDP the frame is the whole datagram with a fixed 160-byte ciphertext.
 AAD is the 33-byte header in both cases.
 
-Four independent 256-bit keys are derived from the configured password and a
-fresh 16-byte `session_id` using HKDF-SHA256 with labels `ctrl_c2s`,
-`ctrl_s2c`, `audio_c2s`, `audio_s2c` (C: libsodium `crypto_kdf_hkdf_sha256_*`,
-Rust: `hkdf`/`sha2`). **No key is ever transmitted.** A new session id on every
-connection lets `seq` restart safely; TCP requires strictly increasing
-sequence numbers, UDP uses a 128-packet replay window.
+Four independent 256-bit keys are derived from an **ephemeral X25519 shared
+secret** and the 16-byte `session_id` using HKDF-SHA256 with labels
+`ctrl_c2s`, `ctrl_s2c`, `audio_c2s`, `audio_s2c` (C: libsodium, Rust:
+`x25519-dalek` + `hkdf`/`sha2`). **No key and no password is ever transmitted
+in clear.**
+
+Before auth, client and server do a plaintext X25519 handshake: only ephemeral
+public keys are exchanged. The server's key is authenticated with
+`HMAC-SHA256(HKDF(password), "kx-server" || client_pub || server_pub)`, so a
+man-in-the-middle cannot impersonate the server. The password is then sent
+**inside the encrypted channel**. A new session id on every connection lets
+`seq` restart safely; TCP requires strictly increasing sequence numbers, UDP
+uses a 128-packet replay window.
+
+> **Use a long, strong password.** Because the handshake tag is derived from
+> it, a captured handshake could be used for an offline guessing attack if the
+> password is weak. The password is still stored in plaintext in the Baresip
+> config (like the SIP account passwords), so protect that file with permissions
+> (`chmod 600`).
 
 Setup — both sides must agree:
 

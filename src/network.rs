@@ -2,8 +2,9 @@
 
 use crate::control::{ControlCmd, ControlEvent};
 use crate::crypto::{
-    decrypt_frame, decrypt_packet, derive_all_keys, encrypt_frame, encrypt_packet,
-    ReplayWindow, StrictSeq, SessionKeys, KEY_LEN, SESSION_ID_LEN,
+    decrypt_frame, decrypt_packet, derive_all_keys, derive_kx_auth_key, encrypt_frame,
+    encrypt_packet, kx_server_tag, KxClient, ReplayWindow, StrictSeq, SessionKeys,
+    KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
 };
 use crate::protocol::{decode_one, decode_one_bytes, encode, encode_bytes, from_json, to_json, CtrlMessage};
 use crate::state::{CallStatus, SessionInfo, AppState};
@@ -22,14 +23,13 @@ const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_UDP_PORT: u16 = 5000;
 
-/// Control-channel codec. Keys are derived from the password and the
-/// `session_id` received in the (plaintext) auth response. From then on every
-/// netstring payload is a ChaCha20-Poly1305 frame using the same header layout
-/// as the audio channel.
+/// Control-channel codec. Keys are derived from the ephemeral X25519 shared
+/// secret and the `session_id` returned by the server. The password is only
+/// sent after encryption is active, so it never appears on the wire.
 struct CtrlCrypto {
     enabled: bool,
     ready: bool,
-    psk: Vec<u8>,
+    kx_shared: [u8; KEY_LEN],
     session_id: [u8; SESSION_ID_LEN],
     tx_key: [u8; KEY_LEN],
     rx_key: [u8; KEY_LEN],
@@ -38,11 +38,11 @@ struct CtrlCrypto {
 }
 
 impl CtrlCrypto {
-    fn new(enabled: bool, psk: Vec<u8>) -> Self {
+    fn new(enabled: bool) -> Self {
         Self {
             enabled,
             ready: false,
-            psk,
+            kx_shared: [0u8; KEY_LEN],
             session_id: [0u8; SESSION_ID_LEN],
             tx_key: [0u8; KEY_LEN],
             rx_key: [0u8; KEY_LEN],
@@ -51,8 +51,9 @@ impl CtrlCrypto {
         }
     }
 
-    fn install_session(&mut self, session_id: [u8; SESSION_ID_LEN]) {
-        let keys = derive_all_keys(&self.psk, &session_id);
+    fn install_session(&mut self, session_id: [u8; SESSION_ID_LEN], shared: [u8; KEY_LEN]) {
+        let keys = derive_all_keys(&shared, &session_id);
+        self.kx_shared = shared;
         self.session_id = session_id;
         self.tx_key = keys.ctrl_c2s;
         self.rx_key = keys.ctrl_s2c;
@@ -94,6 +95,48 @@ async fn send_ctrl<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     let bytes = crypto.lock().seal(msg);
     wr.write_all(&bytes).await
+}
+
+/// Read netstrings until one decrypts to a control message.
+async fn recv_ctrl<R: AsyncReadExt + Unpin>(
+    rd: &mut R,
+    acc: &mut Vec<u8>,
+    crypto: &SyncMutex<CtrlCrypto>,
+) -> Option<CtrlMessage> {
+    loop {
+        if let Some((payload, consumed)) = decode_one_bytes(acc) {
+            let payload = payload.to_vec();
+            acc.drain(..consumed);
+            if let Some(msg) = crypto.lock().open(&payload) {
+                return Some(msg);
+            }
+            continue;
+        }
+        let mut tmp = [0u8; READ_BUF];
+        let n = rd.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        acc.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let v = hex_decode(s).ok()?;
+    if v.len() != N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&v);
+    Some(out)
 }
 
 pub async fn run(
@@ -240,7 +283,6 @@ pub async fn run(
             attempt += 1;
             let (host, tcp_port, udp_port, password, aead_enabled) = {
                 let st = state.lock().await;
-                tracing::debug!("net: password len={}", st.password.len());
                 (
                     st.config.server_host.clone(),
                     st.config.tcp_port,
@@ -250,10 +292,7 @@ pub async fn run(
                 )
             };
             let _ = udp_port; // audio port comes from the session response
-            let crypto = Arc::new(SyncMutex::new(CtrlCrypto::new(
-                aead_enabled,
-                password.as_bytes().to_vec(),
-            )));
+            let crypto = Arc::new(SyncMutex::new(CtrlCrypto::new(aead_enabled)));
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connecting));
 
             let addr = format!("{}:{}", host, tcp_port);
@@ -268,46 +307,82 @@ pub async fn run(
                         token: Some(token.clone()),
                         ..Default::default()
                     };
-                    let data = encode(&auth_msg);
                     let (mut rd, mut wr) = stream.into_split();
+                    let mut acc: Vec<u8> = Vec::new();
+                    let mut auth_ok = false;
 
-                    if wr.write_all(&data).await.is_err() {
-                        tracing::debug!("net: auth write failed");
-                    } else {
-                        tracing::debug!("net: auth sent");
-                        let mut buf = vec![0u8; READ_BUF];
-                        let auth_ok = match timeout(AUTH_TIMEOUT, rd.read(&mut buf)).await {
-                            Ok(Ok(n)) if n > 0 => {
-                                tracing::debug!("net: auth response raw: {}", String::from_utf8_lossy(&buf[..n]));
-                                if let Some((msg, _)) = decode_one(&buf[..n]) {
-                                    tracing::debug!("net: auth decoded: ok={:?}, status={:?}", msg.ok, msg.status);
-                                    let ok = msg.ok == Some(true) || msg.status.as_deref() == Some("ok");
-                                    // In AEAD mode the server includes the fresh session_id in
-                                    // the plaintext auth response. It is the seed for all four
-                                    // derived channel keys.
-                                    if ok && aead_enabled {
-                                        if let Some(sid_hex) = &msg.session_id {
-                                            if let Ok(sid_bytes) = hex_decode(sid_hex) {
-                                                if sid_bytes.len() == SESSION_ID_LEN {
-                                                    let mut sid = [0u8; SESSION_ID_LEN];
-                                                    sid.copy_from_slice(&sid_bytes);
-                                                    crypto.lock().install_session(sid);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ok && (!aead_enabled || crypto.lock().ready)
-                                } else { false }
-                            }
-                            _ => false,
+                    if aead_enabled {
+                        // X25519 bootstrap. The plaintext exchange only contains
+                        // ephemeral public keys; the password is sent afterwards,
+                        // inside the encrypted channel.
+                        let auth_key = derive_kx_auth_key(password.as_bytes());
+                        let kx = KxClient::generate();
+                        let hello = CtrlMessage {
+                            command: "kx_hello".into(),
+                            params: serde_json::Value::String(hex_encode(&kx.public)),
+                            token: Some(token.clone()),
+                            ..Default::default()
                         };
-                        tracing::debug!("net: auth_ok={}", auth_ok);
-                        if !auth_ok {
-                            let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::AuthFailed));
-                            let _ = event_tx.send(ControlEvent::Log("authentication failed".into()));
-                            sleep(Duration::from_secs(5)).await;
-                            break 'conn;
+                        if wr.write_all(&encode(&hello)).await.is_ok() {
+                            let resp = match timeout(
+                                AUTH_TIMEOUT,
+                                recv_ctrl(&mut rd, &mut acc, &crypto),
+                            )
+                            .await
+                            {
+                                Ok(Some(m)) => Some(m),
+                                _ => None,
+                            };
+                            if let Some(resp) = resp {
+                                let server_pub = resp
+                                    .kx_pub
+                                    .as_deref()
+                                    .and_then(hex_fixed::<KX_PUB_LEN>);
+                                let sid = resp
+                                    .session_id
+                                    .as_deref()
+                                    .and_then(hex_fixed::<SESSION_ID_LEN>);
+                                let tag = resp.kx_tag.as_deref().and_then(hex_fixed::<32>);
+                                if let (Some(server_pub), Some(sid), Some(tag)) =
+                                    (server_pub, sid, tag)
+                                {
+                                    // Verify the server knows the password before
+                                    // trusting its ephemeral key.
+                                    if kx_server_tag(&auth_key, &kx.public, &server_pub) == tag {
+                                        let shared = kx.shared_with(server_pub);
+                                        crypto.lock().install_session(sid, shared);
+                                        if send_ctrl(&mut wr, &crypto, &auth_msg).await.is_ok() {
+                                            auth_ok = matches!(
+                                                timeout(
+                                                    AUTH_TIMEOUT,
+                                                    recv_ctrl(&mut rd, &mut acc, &crypto)
+                                                )
+                                                .await,
+                                                Ok(Some(m))
+                                                    if m.ok == Some(true)
+                                                        || m.status.as_deref() == Some("ok")
+                                            );
+                                        }
+                                    } else {
+                                        tracing::warn!("net: server X25519 tag mismatch");
+                                    }
+                                }
+                            }
                         }
+                    } else if wr.write_all(&encode(&auth_msg)).await.is_ok() {
+                        auth_ok = matches!(
+                            timeout(AUTH_TIMEOUT, recv_ctrl(&mut rd, &mut acc, &crypto)).await,
+                            Ok(Some(m)) if m.ok == Some(true) || m.status.as_deref() == Some("ok")
+                        );
+                    }
+
+                    tracing::debug!("net: auth_ok={}", auth_ok);
+                    if !auth_ok {
+                        let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::AuthFailed));
+                        let _ = event_tx.send(ControlEvent::Log("authentication failed".into()));
+                        sleep(Duration::from_secs(5)).await;
+                        break 'conn;
+                    }
                         let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connected));
                         let _ = event_tx.send(ControlEvent::Log("connected".into()));
 
@@ -339,7 +414,7 @@ pub async fn run(
                         let (tcp_closed_tx, mut tcp_closed_rx) = tokio::sync::oneshot::channel::<()>();
                         let mut rd_tcp = rd;
                         tokio::spawn(async move {
-                            let mut read_buf = Vec::new();
+                            let mut read_buf = acc;
                             let mut tmp = [0u8; READ_BUF];
                             loop {
                                 match rd_tcp.read(&mut tmp).await {
@@ -418,7 +493,7 @@ pub async fn run(
                                                     let (tx_key, rx_key) = {
                                                         let c = crypto_sess.lock();
                                                         if c.enabled {
-                                                            let dk = derive_all_keys(&c.psk, &sid);
+                                                            let dk = derive_all_keys(&c.kx_shared, &sid);
                                                             (dk.audio_c2s, dk.audio_s2c)
                                                         } else {
                                                             let tk = msg.session_key_tx.as_ref()
@@ -569,7 +644,6 @@ pub async fn run(
                         if peer_closed {
                             retry_delay = Duration::from_secs(1);
                         }
-                    }
                 }
                 Err(e) => {
                     let _ = event_tx.send(ControlEvent::Log(format!("connect failed: {}", e)));

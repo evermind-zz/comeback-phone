@@ -18,7 +18,9 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use hkdf::Hkdf;
+use hkdf::hmac::{Hmac, Mac};
 use sha2::Sha256;
+use x25519_dalek::{EphemeralSecret, PublicKey};
 
 pub const VERSION: u8 = 1;
 pub const SESSION_ID_LEN: usize = 16;
@@ -37,6 +39,16 @@ pub const LABEL_CTRL_S2C: &[u8] = b"ctrl_s2c";
 pub const LABEL_AUDIO_C2S: &[u8] = b"audio_c2s";
 pub const LABEL_AUDIO_S2C: &[u8] = b"audio_s2c";
 
+// X25519 bootstrap. The password is never used as a channel key; it only
+// authenticates the server's ephemeral public key so a MITM cannot impersonate
+// the server. Use a long, strong password: a captured handshake could
+// otherwise be used for an offline guessing attack.
+pub const KX_SALT: &[u8] = b"baresip-kx-salt";
+pub const KX_INFO: &[u8] = b"kx_auth";
+pub const KX_SERVER_CONTEXT: &[u8] = b"kx-server";
+pub const KX_PUB_LEN: usize = 32;
+pub const KX_TAG_LEN: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
     pub session_id: [u8; SESSION_ID_LEN],
@@ -53,6 +65,46 @@ pub fn derive_key(psk: &[u8], session_id: &[u8; SESSION_ID_LEN], label: &[u8]) -
     hk.expand(label, &mut out)
         .expect("HKDF output length is fixed at 32 bytes");
     out
+}
+
+/// Derive the bootstrap authentication key from the shared password.
+pub fn derive_kx_auth_key(password: &[u8]) -> [u8; KEY_LEN] {
+    let hk = Hkdf::<Sha256>::new(Some(KX_SALT), password);
+    let mut out = [0u8; KEY_LEN];
+    hk.expand(KX_INFO, &mut out).expect("HKDF output is 32 bytes");
+    out
+}
+
+/// HMAC over the server's ephemeral key, proving it knows the password.
+pub fn kx_server_tag(
+    auth_key: &[u8; KEY_LEN],
+    client_pub: &[u8; KX_PUB_LEN],
+    server_pub: &[u8; KX_PUB_LEN],
+) -> [u8; KX_TAG_LEN] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(auth_key).expect("HMAC key");
+    mac.update(KX_SERVER_CONTEXT);
+    mac.update(client_pub);
+    mac.update(server_pub);
+    mac.finalize().into_bytes().into()
+}
+
+pub struct KxClient {
+    secret: EphemeralSecret,
+    pub public: [u8; KX_PUB_LEN],
+}
+
+impl KxClient {
+    pub fn generate() -> Self {
+        let secret = EphemeralSecret::random();
+        let public = PublicKey::from(&secret).to_bytes();
+        Self { secret, public }
+    }
+
+    pub fn shared_with(self, server_pub: [u8; KX_PUB_LEN]) -> [u8; KEY_LEN] {
+        self.secret
+            .diffie_hellman(&PublicKey::from(server_pub))
+            .to_bytes()
+    }
 }
 
 /// Derive all four channel keys at once.
@@ -359,5 +411,36 @@ mod tests {
         assert!(!s.accept(1));
         s.reset();
         assert!(s.accept(1));
+    }
+
+    #[test]
+    fn kx_bootstrap_matches_on_both_sides() {
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let password = b"correct horse battery staple";
+        let auth = derive_kx_auth_key(password);
+
+        let client = KxClient::generate();
+        let client_pub = client.public;
+
+        let server_secret = StaticSecret::from([7u8; KEY_LEN]);
+        let server_pub = PublicKey::from(&server_secret).to_bytes();
+
+        let client_shared = client.shared_with(server_pub);
+        let server_shared = server_secret
+            .diffie_hellman(&PublicKey::from(client_pub))
+            .to_bytes();
+        assert_eq!(client_shared, server_shared);
+
+        let tag = kx_server_tag(&auth, &client_pub, &server_pub);
+        let other = kx_server_tag(&auth, &client_pub, &[9u8; KX_PUB_LEN]);
+        assert_ne!(tag, other);
+
+        // Keys derived from the same shared secret must match.
+        let sid = [3u8; SESSION_ID_LEN];
+        assert_eq!(
+            derive_all_keys(&client_shared, &sid).ctrl_c2s,
+            derive_all_keys(&server_shared, &sid).ctrl_c2s
+        );
     }
 }

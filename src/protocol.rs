@@ -45,6 +45,10 @@ pub struct CtrlMessage {
     pub call_id: Option<String>,
     #[serde(default)]
     pub on_hold: Option<bool>,
+    #[serde(default)]
+    pub kx_pub: Option<String>,
+    #[serde(default)]
+    pub kx_tag: Option<String>,
 }
 
 impl CtrlMessage {

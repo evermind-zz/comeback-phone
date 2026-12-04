@@ -5,11 +5,15 @@
 - Unified AEAD framing for control and audio: the netstring payload on TCP is
   now the same `[version][session_id][seq][ts][ciphertext][tag]` frame used for
   UDP audio, so the netstring parser itself is unchanged.
-- Added `ctrl_tcp_aead` on both sides. Keys for control (both directions) and
-  audio (both directions) are derived from the password and a fresh session id
-  with HKDF-SHA256 and are never transmitted. TCP uses strictly increasing
-  sequence numbers; UDP uses a replay window and re-latches the peer on every
-  authenticated packet.
+- Added `ctrl_tcp_aead` on both sides. The password is no longer transmitted in
+  clear: an ephemeral X25519 bootstrap (authenticated by a password-derived
+  HMAC) establishes the session, then all control traffic including the `auth`
+  command is encrypted. Channel keys for control and audio (both directions)
+  are derived from the X25519 secret and a fresh session id with HKDF-SHA256.
+  TCP uses strictly increasing sequence numbers; UDP uses a replay window and
+  re-latches the peer on every authenticated packet.
+- Use a long, strong control password: it also keys the handshake authentication
+  and is therefore subject to offline guessing if a handshake is captured.
 
 ## 0.2.0
 
