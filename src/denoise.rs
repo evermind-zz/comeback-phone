@@ -25,12 +25,14 @@ use std::collections::VecDeque;
 /// One WebRTC processing frame: 10 ms at 8 kHz.
 const FRAME: usize = 80;
 
-// Silence gate tuning. VAD runs on 10 ms frames; keep the gate open briefly
-// after the last speech frame and fade out slowly to avoid chopping words.
+// Silence gate tuning. VAD runs on 10 ms frames; keep the gate open through
+// short pauses and fade slowly so word onsets/endings are not clipped.
 const VAD_THRESHOLD: f32 = 0.5;
+const VAD_MIN_FRAMES: u32 = 1; // 20 ms of consistent VAD speech
 const GATE_HOLD_FRAMES: u32 = 30; // 300 ms
-const GATE_RELEASE_STEP: f32 = 1.0 / 15.0; // ~150 ms fade
-const GATE_SILENCE_GAIN: f32 = 0.003; // about -50 dB
+const GATE_ATTACK_STEP: f32 = 1.0 / 40.0; // ~5 ms fade-in
+const GATE_RELEASE_STEP: f32 = 1.0 / 1600.0; // ~200 ms fade-out
+const GATE_SILENCE_GAIN: f32 = 0.1; // about -20 dB, never fully closed
 /// Sonora's RNN VAD expects samples in the int16 range, not normalised ±1.
 const VAD_SCALE: f32 = 32768.0;
 
@@ -43,6 +45,7 @@ struct SilenceGate {
     vad: VoiceActivityDetectorWrapper,
     hold: u32,
     gain: f32,
+    vad_run: u32,
 }
 
 impl SilenceGate {
@@ -51,12 +54,14 @@ impl SilenceGate {
             vad: VoiceActivityDetectorWrapper::new(detect_backend(), 8000),
             hold: 0,
             gain: 1.0,
+            vad_run: 0,
         }
     }
 
     fn bypass(&mut self) {
         self.hold = 0;
         self.gain = 1.0;
+        self.vad_run = 0;
     }
 
     fn apply(&mut self, frame: &mut [f32; FRAME]) {
@@ -64,12 +69,19 @@ impl SilenceGate {
         for (dst, src) in vad_frame.iter_mut().zip(frame.iter()) {
             *dst = *src * VAD_SCALE;
         }
-        let speech = self.vad.analyze(&vad_frame) >= VAD_THRESHOLD;
+        let vad_speech = self.vad.analyze(&vad_frame) >= VAD_THRESHOLD;
+
+        // Require two consecutive speech frames so a single noisy frame does
+        // not keep the gate open; 20 ms is still short enough for word onsets.
+        self.vad_run = if vad_speech { self.vad_run + 1 } else { 0 };
+        let speech = self.vad_run >= VAD_MIN_FRAMES;
+
         if speech {
             self.hold = GATE_HOLD_FRAMES;
         } else {
             self.hold = self.hold.saturating_sub(1);
         }
+
         let target = if speech || self.hold > 0 {
             1.0
         } else {
@@ -77,7 +89,7 @@ impl SilenceGate {
         };
         for s in frame.iter_mut() {
             if self.gain < target {
-                self.gain = (self.gain + GATE_RELEASE_STEP).min(target);
+                self.gain = (self.gain + GATE_ATTACK_STEP).min(target);
             } else {
                 self.gain = (self.gain - GATE_RELEASE_STEP).max(target);
             }
@@ -379,6 +391,34 @@ mod tests {
         assert!(
             sum_out < sum_in * 0.5,
             "gate should attenuate silence: in={sum_in} out={sum_out}"
+        );
+    }
+
+    #[test]
+    fn silence_gate_opens_for_loud_onset() {
+        // After a quiet background, a loud word onset must pass through almost
+        // immediately (fast energy attack, not only the VAD).
+        let mut ns = NoiseSuppressor::new();
+        let mut rng = 0x9e37_79b9u32;
+        for _ in 0..8000 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let s = ((rng >> 16) as f32 / 32768.0 - 1.0) * 0.01;
+            let _ = ns.process(&[s], false, 0.35, false, false, true);
+        }
+        let mut sum_in = 0.0f64;
+        let mut sum_out = 0.0f64;
+        for n in 0..1600 {
+            let t = n as f32 / 8000.0;
+            let s = 0.3 * (2.0 * std::f32::consts::PI * 300.0 * t).sin();
+            let o = ns.process(&[s], false, 0.35, false, false, true);
+            if n >= 160 {
+                sum_in += (s as f64).abs();
+                sum_out += o.iter().map(|v| (*v as f64).abs()).sum::<f64>();
+            }
+        }
+        assert!(
+            sum_out > sum_in * 0.8,
+            "gate should pass a loud onset: in={sum_in} out={sum_out}"
         );
     }
 

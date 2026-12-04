@@ -120,7 +120,7 @@ Microphone processing uses WebRTC's DSP (classic algorithms, no neural network) 
 - **Noise suppression** (`sonora` NS) with a strength slider.
 - **Echo cancellation** (AEC3), fed by the far-end playback stream.
 - **Automatic gain control** (AGC2), enabled by default; disable it if it lifts background noise during silence.
-- **Silence gate**, enabled by default: WebRTC's RNN VAD (the one used internally by AGC2) detects non-speech 10 ms frames and fades them down, with a 300 ms hold and ~150 ms release so words are not chopped.
+- **Silence gate**, enabled by default: WebRTC's RNN VAD (the one used internally by AGC2) detects non-speech 10 ms frames and fades them to −20 dB (never fully silent), with a 300 ms hold and ~200 ms release so word onsets and endings are not chopped.
 
 All four are toggled independently in Settings; headless flags are `--agc` / `--no-agc` and `--no-silence-gate`. WebRTC applies a fixed internal order regardless of which stages are enabled: **high-pass filter → echo cancellation → noise suppression → AGC2** (the AGC limiter runs last). The silence gate runs **after** AGC2, so it also suppresses noise that AGC has lifted. This order is intentional: AEC removes echo before NS can mistake it for noise, NS runs before AGC so gain does not amplify noise, and AGC's limiter prevents clipping before encoding. The microphone recording contains the processed signal (post-gain, post-resample, post-DSP), while the speaker recording contains the decoded far-end audio.
 
