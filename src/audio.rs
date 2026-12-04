@@ -21,6 +21,7 @@ pub struct AudioControls {
     noise_cancel: Arc<AtomicBool>,
     noise_strength: Arc<AtomicU32>,
     echo_cancel: Arc<AtomicBool>,
+    agc: Arc<AtomicBool>,
     pub spk_recorder: Arc<Mutex<Option<SharedRecorder>>>,
     pub mic_recorder: Arc<Mutex<Option<SharedRecorder>>>,
     pub mix_recorder: Arc<Mutex<Option<SharedRecorder>>>,
@@ -37,6 +38,7 @@ impl AudioControls {
             noise_cancel: Arc::new(AtomicBool::new(true)),
             noise_strength: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             echo_cancel: Arc::new(AtomicBool::new(true)),
+            agc: Arc::new(AtomicBool::new(false)),
             spk_recorder: Arc::new(Mutex::new(None)),
             mic_recorder: Arc::new(Mutex::new(None)),
             mix_recorder: Arc::new(Mutex::new(None)),
@@ -61,6 +63,19 @@ impl AudioControls {
 
     pub fn echo_cancel(&self) -> bool {
         self.echo_cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn with_agc(mut self, enabled: bool) -> Self {
+        self.agc.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_agc(&self, enabled: bool) {
+        self.agc.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn agc(&self) -> bool {
+        self.agc.load(Ordering::Relaxed)
     }
 
     pub fn set_noise_cancel(&self, enabled: bool) {
@@ -299,13 +314,15 @@ pub fn start(
                 };
                 resampled.truncate(out_len);
 
-                // Noise cancellation (WebRTC NS) + echo cancellation (WebRTC AEC3)
-                // to remove steady fan noise and speaker echo.
-                let cleaned = if mic_controls.noise_cancel() {
+                // Noise suppression, echo cancellation and AGC are independent
+                // WebRTC stages; run the pipeline if any of them is enabled.
+                let noise = mic_controls.noise_cancel();
+                let echo = mic_controls.echo_cancel();
+                let agc = mic_controls.agc();
+                let cleaned = if noise || echo || agc {
                     let strength = mic_controls.noise_strength();
                     let mut ns = denoiser_cb.lock().unwrap();
-                    ns.set_echo_cancel(mic_controls.echo_cancel());
-                    ns.process(&resampled, strength)
+                    ns.process(&resampled, noise, strength, echo, agc)
                 } else {
                     resampled
                 };
@@ -417,7 +434,6 @@ pub fn start(
             let render: Vec<f32> = pcm[..n].iter().map(|&s| s as f32 / 32768.0).collect();
             if spk_rec_controls.echo_cancel() {
                 let mut ns = denoiser_spk.lock().unwrap();
-                ns.set_echo_cancel(true);
                 ns.feed_render(&render);
             }
             let mut q = spk_queue.lock().unwrap();

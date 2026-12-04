@@ -35,7 +35,7 @@ impl ComeBackPhoneApp {
         state: Arc<tokio::sync::Mutex<AppState>>,
         rt: Handle,
     ) -> Self {
-        let (mute, mic_vol, spk_vol, noise_cancel, noise_strength, echo_cancel) = {
+        let (mute, mic_vol, spk_vol, noise_cancel, noise_strength, echo_cancel, agc) = {
             let st = rt.block_on(state.lock());
             (
                 st.mute.clone(),
@@ -44,11 +44,13 @@ impl ComeBackPhoneApp {
                 st.config.noise_cancel,
                 st.config.noise_strength,
                 st.config.echo_cancel,
+                st.config.agc,
             )
         };
         let audio_controls = AudioControls::new(mute, mic_vol, spk_vol)
             .with_noise_cancel(noise_cancel, noise_strength)
-            .with_echo_cancel(echo_cancel);
+            .with_echo_cancel(echo_cancel)
+            .with_agc(agc);
         Self {
             cmd_tx,
             event_rx,

@@ -113,6 +113,16 @@ Ensure `netaudio_port` is outside the Baresip RTP port range.
 - UDP 5000 (audio) — VPN interface only.
 - Preserve existing Docker chains; do not flush.
 
+## Audio processing
+
+Microphone processing uses WebRTC's DSP (classic algorithms, no neural network) and the three stages are independent:
+
+- **Noise suppression** (`sonora` NS) with a strength slider.
+- **Echo cancellation** (AEC3), fed by the far-end playback stream.
+- **Automatic gain control** (AGC2), optional and off by default because it can lift background noise during silence.
+
+All three are toggled in Settings; AGC is also available as `--agc` in headless mode. The microphone recording contains the processed signal (post-gain, post-resample, post-DSP), while the speaker recording contains the decoded far-end audio.
+
 ## Recording format
 
 Recordings (`rec-<timestamp>-spk.wav`, `-mic.wav`, `-mix.wav`) are **8 kHz mono 16-bit PCM**, matching the G.711 A-law call path. Speaker and microphone are written from the same 20 ms clock, so the files are sample-aligned and have identical length; silence is padded when no far-end audio has arrived yet.

@@ -217,6 +217,14 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 app.audio_controls.set_echo_cancel(st.config.echo_cancel);
                 let _ = st.config.save();
             }
+            if ui
+                .checkbox(&mut st.config.agc, "AGC")
+                .on_hover_text("Automatic gain control (WebRTC AGC2)")
+                .changed()
+            {
+                app.audio_controls.set_agc(st.config.agc);
+                let _ = st.config.save();
+            }
         });
 
         ui.separator();

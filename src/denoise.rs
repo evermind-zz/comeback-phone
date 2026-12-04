@@ -13,20 +13,31 @@
 //! The engine is configured for 8 kHz mono, matching the G.711 A-law (PCMA)
 //! call path. WebRTC processes ~10 ms frames, i.e. 80 samples at 8 kHz.
 
-use sonora::config::{EchoCanceller, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel};
+use sonora::config::{
+    AdaptiveDigital, EchoCanceller, FixedDigital, GainController2, HighPassFilter,
+    NoiseSuppression, NoiseSuppressionLevel,
+};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::VecDeque;
 
 /// One WebRTC processing frame: 10 ms at 8 kHz.
 const FRAME: usize = 80;
 
+/// Which WebRTC processing stages are enabled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stages {
+    noise_suppression: bool,
+    echo_canceller: bool,
+    agc: bool,
+    level: NoiseSuppressionLevel,
+}
+
 pub struct NoiseSuppressor {
     apm: AudioProcessing,
     in_buf: VecDeque<f32>,
     out_buf: VecDeque<f32>,
     render_buf: VecDeque<f32>,
-    level: NoiseSuppressionLevel,
-    echo_cancel: bool,
+    stages: Stages,
 }
 
 impl NoiseSuppressor {
@@ -35,38 +46,43 @@ impl NoiseSuppressor {
     }
 
     pub fn with_level(level: NoiseSuppressionLevel) -> Self {
+        let stages = Stages {
+            noise_suppression: true,
+            echo_canceller: true,
+            agc: false,
+            level,
+        };
         Self {
-            apm: build_engine(level),
+            apm: build_engine(stages),
             in_buf: VecDeque::with_capacity(FRAME * 4),
             out_buf: VecDeque::with_capacity(FRAME * 4),
             render_buf: VecDeque::with_capacity(FRAME * 4),
-            level,
-            echo_cancel: true,
+            stages,
         }
     }
 
-    /// Enable/disable the acoustic echo canceller. The engine is built with
-    /// AEC enabled; when disabled we simply stop feeding it the far-end
-    /// (render) reference, so no echo path is estimated or subtracted.
-    pub fn set_echo_cancel(&mut self, enabled: bool) {
-        self.echo_cancel = enabled;
-        if !enabled {
-            self.render_buf.clear();
-        }
-    }
-
-    fn set_level(&mut self, level: NoiseSuppressionLevel) {
-        if level == self.level {
+    /// Update which stages run. Reconfigures the engine only on change.
+    fn configure(&mut self, noise: bool, strength: f32, echo: bool, agc: bool) {
+        let stages = Stages {
+            noise_suppression: noise,
+            echo_canceller: echo,
+            agc,
+            level: level_from_strength(strength),
+        };
+        if stages == self.stages {
             return;
         }
-        self.level = level;
-        self.apm.apply_config(engine_config(level));
+        self.stages = stages;
+        self.apm.apply_config(engine_config(stages));
+        if !echo {
+            self.render_buf.clear();
+        }
     }
 
     /// Feed the far-end (speaker / playback) signal as the AEC reference.
     /// Mono 8 kHz samples, in arrival order.
     pub fn feed_render(&mut self, input: &[f32]) {
-        if !self.echo_cancel {
+        if !self.stages.echo_canceller {
             return;
         }
         self.render_buf.extend(input.iter().copied());
@@ -82,11 +98,17 @@ impl NoiseSuppressor {
         }
     }
 
-    /// Feed mono 8 kHz capture samples; return the denoised, echo-cancelled
-    /// samples that are ready. `strength` in 0.0..=1.0 selects the suppression
-    /// level.
-    pub fn process(&mut self, input: &[f32], strength: f32) -> Vec<f32> {
-        self.set_level(level_from_strength(strength));
+    /// Feed mono 8 kHz capture samples. Noise suppression, echo cancellation
+    /// and AGC are independent; `strength` only affects noise suppression.
+    pub fn process(
+        &mut self,
+        input: &[f32],
+        noise: bool,
+        strength: f32,
+        echo: bool,
+        agc: bool,
+    ) -> Vec<f32> {
+        self.configure(noise, strength, echo, agc);
         self.in_buf.extend(input.iter().copied());
 
         while self.in_buf.len() >= FRAME {
@@ -125,22 +147,32 @@ fn level_from_strength(strength: f32) -> NoiseSuppressionLevel {
     }
 }
 
-fn engine_config(level: NoiseSuppressionLevel) -> Config {
+fn engine_config(stages: Stages) -> Config {
     Config {
         high_pass_filter: Some(HighPassFilter::default()),
-        echo_canceller: Some(EchoCanceller::default()),
-        noise_suppression: Some(NoiseSuppression {
-            level,
+        echo_canceller: stages
+            .echo_canceller
+            .then(EchoCanceller::default),
+        noise_suppression: stages.noise_suppression.then(|| NoiseSuppression {
+            level: stages.level,
             ..Default::default()
+        }),
+        // AGC2 is opt-in: it can raise noise during silence, so it is not
+        // enabled by default. The adaptive digital stage plus the limiter is
+        // the standard WebRTC configuration.
+        gain_controller2: stages.agc.then(|| GainController2 {
+            input_volume_controller: false,
+            adaptive_digital: Some(AdaptiveDigital::default()),
+            fixed_digital: FixedDigital::default(),
         }),
         ..Default::default()
     }
 }
 
-fn build_engine(level: NoiseSuppressionLevel) -> AudioProcessing {
+fn build_engine(stages: Stages) -> AudioProcessing {
     let stream = StreamConfig::new(8000, 1);
     AudioProcessing::builder()
-        .config(engine_config(level))
+        .config(engine_config(stages))
         .capture_config(stream)
         .render_config(stream)
         .build()
@@ -154,7 +186,7 @@ mod tests {
     fn preserves_sample_count() {
         let mut ns = NoiseSuppressor::new();
         let input = vec![0.1f32; 8000];
-        let out = ns.process(&input, 1.0);
+        let out = ns.process(&input, true, 1.0, true, false);
         // Output is emitted in whole 80-sample frames.
         assert_eq!(out.len(), 8000);
     }
@@ -171,7 +203,7 @@ mod tests {
             } else {
                 0.0
             };
-            out.extend(ns.process(&[noise + speech], 1.0));
+            out.extend(ns.process(&[noise + speech], true, 1.0, true, false));
         }
         assert_eq!(out.len(), 16000);
         assert!(out.iter().all(|s| s.is_finite()));
@@ -189,7 +221,7 @@ mod tests {
         for n in 0..24000 {
             let t = n as f32 / 8000.0;
             let s = 0.05 * (2.0 * std::f32::consts::PI * 200.0 * t).sin();
-            let o = ns.process(&[s], 1.0);
+            let o = ns.process(&[s], true, 1.0, true, false);
             if n > 16000 {
                 // skip warm-up
                 sum_in += (s as f64).abs();
@@ -213,19 +245,50 @@ mod tests {
             let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
             let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
             ns.feed_render(&[far]);
-            out.extend(ns.process(&[near], 0.35));
+            out.extend(ns.process(&[near], true, 0.35, true, false));
         }
         assert_eq!(out.len(), 8000);
         assert!(out.iter().all(|s| s.is_finite()));
     }
 
     #[test]
-    fn disabled_echo_cancel_ignores_render() {
+    fn echo_cancel_runs_without_noise_suppression() {
+        // Echo cancel must be independent of noise suppression: disabling NS
+        // while AEC is on must still run the processing pipeline.
         let mut ns = NoiseSuppressor::new();
-        ns.set_echo_cancel(false);
-        ns.feed_render(&[0.5f32; 800]);
-        // Should simply pass through capture without panicking.
-        let out = ns.process(&[0.1f32; 800], 0.0);
+        let mut out = Vec::new();
+        for n in 0..8000 {
+            let t = n as f32 / 8000.0;
+            let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
+            let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+            ns.feed_render(&[far]);
+            out.extend(ns.process(&[near], false, 1.0, true, false));
+        }
+        assert_eq!(out.len(), 8000);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn all_stages_disabled_keeps_length() {
+        let mut ns = NoiseSuppressor::new();
+        let input = vec![0.1f32; 800];
+        let out = ns.process(&input, false, 0.35, false, false);
         assert_eq!(out.len(), 800);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn agc_keeps_output_finite_and_bounded() {
+        let mut ns = NoiseSuppressor::new();
+        let mut out = Vec::new();
+        for n in 0..16000 {
+            let t = n as f32 / 8000.0;
+            let s = 0.05 * (2.0 * std::f32::consts::PI * 800.0 * t).sin();
+            out.extend(ns.process(&[s], true, 0.35, false, true));
+        }
+        assert_eq!(out.len(), 16000);
+        assert!(out.iter().all(|s| s.is_finite()));
+        let peak = out.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(peak <= 1.0, "AGC output should stay normalised, peak={peak}");
     }
 }
