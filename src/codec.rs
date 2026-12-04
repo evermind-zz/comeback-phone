@@ -1,8 +1,10 @@
 //! G.711 A-law (PCMA) codec.
 //!
-//! Implements the standard Sun/ITU-T conversion. The previous hand-rolled
-//! variant biased negative samples by half a quantisation step, which added
-//! audible distortion (especially at low levels).
+//! Implements the standard Sun/ITU-T conversion. This is bit-identical to
+//! libre's table-based `g711_pcm2alaw`/`g711_alaw2pcm`, which Baresip uses in
+//! its `g711` module (verified over all 65536 encode inputs and all 256 decode
+//! bytes). The server side calls those libre routines directly; the dialer
+//! keeps this Rust version so it stays a self-contained crate.
 
 const SEG_END: [i32; 8] = [0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF];
 const QUANT_MASK: i32 = 0x0F;
