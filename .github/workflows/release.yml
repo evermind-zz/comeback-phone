@@ -18,7 +18,7 @@ jobs:
         include:
           - { name: linux-x86_64,    os: ubuntu-24.04,  target: x86_64-unknown-linux-gnu,    bin: comeback-phone,     ext: tar.gz }
           - { name: windows-x86_64,  os: windows-latest,target: x86_64-pc-windows-msvc,      bin: comeback-phone.exe, ext: zip }
-          - { name: macos-x86_64,    os: macos-13,      target: x86_64-apple-darwin,          bin: comeback-phone,     ext: tar.gz }
+          - { name: macos-x86_64,    os: macos-15-intel, target: x86_64-apple-darwin,          bin: comeback-phone,     ext: tar.gz }
           - { name: macos-aarch64,   os: macos-latest,  target: aarch64-apple-darwin,         bin: comeback-phone,     ext: tar.gz }
 
     steps:
@@ -35,12 +35,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev pkg-config
 
       - name: Build (release)
-        working-directory: comeback-phone
         run: cargo build --release --target ${{ matrix.target }} --locked
 
       - name: Test
         if: matrix.name == 'linux-x86_64'
-        working-directory: comeback-phone
         run: cargo test --locked
 
       - name: Package (Linux)
@@ -110,6 +108,7 @@ jobs:
           rm -f nfpm
 
       - name: Build .deb (universal Debian/Ubuntu)
+        working-directory: packaging/nfpm
         env:
           NFPM_ARCH: amd64
           NFPM_VERSION: ${{ github.ref_name }}
@@ -121,10 +120,11 @@ jobs:
             [0-9]*) ;;  # tag like v0.2.0 -> valid deb/rpm version
             *) VERSION=0.2.0 ;;  # manual dispatch on a branch -> fallback
           esac
-          mkdir -p out
-          NFPM_VERSION="$VERSION" nfpm package --config packaging/nfpm/nfpm.yaml --packager deb --target "out/comeback-phone_${VERSION}_amd64.deb"
+          mkdir -p "${{ github.workspace }}/out"
+          NFPM_VERSION="$VERSION" nfpm package --config nfpm.yaml --packager deb --target "${{ github.workspace }}/out/comeback-phone_${VERSION}_amd64.deb"
 
       - name: Build .rpm (Fedora/RHEL)
+        working-directory: packaging/nfpm
         env:
           NFPM_ARCH: amd64
           NFPM_VERSION: ${{ github.ref_name }}
@@ -136,7 +136,7 @@ jobs:
             [0-9]*) ;;
             *) VERSION=0.2.0 ;;
           esac
-          NFPM_VERSION="$VERSION" nfpm package --config packaging/nfpm/nfpm.yaml --packager rpm --target "out/comeback-phone-${VERSION}-1.x86_64.rpm"
+          NFPM_VERSION="$VERSION" nfpm package --config nfpm.yaml --packager rpm --target "${{ github.workspace }}/out/comeback-phone-${VERSION}-1.x86_64.rpm"
 
       - uses: actions/upload-artifact@v4
         with:

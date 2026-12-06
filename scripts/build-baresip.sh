@@ -2,7 +2,9 @@
 # Cross-compile the baresip fork with the module set this project needs:
 #   ctrl_tcp, netaudio, g711, stdio, menu, account, stun, ice, uuid
 # Reads the fork from ./baresip (cloned by the workflow) and dependencies from
-# ./deps/<TARGET>-<VARIANT> (built by build-baresip-deps.sh).set -euo pipefail
+# ./deps/<TARGET>-<VARIANT> (built by build-baresip-deps.sh).
+
+set -euo pipefail
 
 : "${TARGET:?TARGET is required}"
 : "${CC_TARGET:?CC_TARGET is required}"

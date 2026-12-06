@@ -8,7 +8,7 @@ maintainer: ComeBack Phone <noreply@example.com>
 description: |
   Native cross-platform GUI dialer for Baresip.
   Connects to the Baresip TCP control interface and sends/receives encrypted
-  PCMA audio over UDP (ChaCha20-Poly1305).
+  PCMA audio over UDP or TCP (ChaCha20-Poly1305).
 homepage: https://github.com/OWNER/phone-trap
 license: MIT OR Apache-2.0
 

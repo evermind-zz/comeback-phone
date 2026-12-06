@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the dependency chain for a cross-compiled baresip:
 #   zlib -> libsodium -> mbedtls -> re (libre)
-# Each goes into a per-target sysroot prefix under $PWD/deps/<TARGET>-<VARIANT>.set -euo pipefail
+# Each goes into a per-target sysroot prefix under $PWD/deps/<TARGET>-<VARIANT>.
+
+set -euo pipefail
 
 : "${TARGET:?TARGET is required}"
 : "${CC_TARGET:?CC_TARGET is required}"

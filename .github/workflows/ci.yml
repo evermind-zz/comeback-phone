@@ -13,10 +13,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev pkg-config
+
       - name: Build
-        working-directory: comeback-phone
         run: cargo build --release
+
       - name: Test
-        working-directory: comeback-phone
         run: cargo test

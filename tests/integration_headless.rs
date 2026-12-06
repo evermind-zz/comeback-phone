@@ -83,6 +83,9 @@ async fn tcp_auth_flow_headless() {
     let mut cfg = config;
     cfg.server_host = "127.0.0.1".into();
     cfg.tcp_port = addr.port();
+    // This mock speaks the legacy plaintext protocol; the AEAD path needs the
+    // X25519 handshake, which is covered by unit tests and live tests.
+    cfg.ctrl_tcp_aead = false;
     let state = Arc::new(tokio::sync::Mutex::new(AppState::new(cfg)));
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
