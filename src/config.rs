@@ -79,7 +79,7 @@ impl Default for AppConfig {
             mic_volume: 1.0,
             spk_volume: 1.0,
             ui_dark: true,
-            ctrl_tcp_aead: false,
+            ctrl_tcp_aead: true,
             auto_connect: true,
             noise_cancel: true,
             noise_strength: default_noise_strength(),
@@ -87,8 +87,8 @@ impl Default for AppConfig {
             agc: true,
             silence_gate: true,
             record_enabled: false,
-            record_mix: false,
-            stop_record_on_hangup: false,
+            record_mix: true,
+            stop_record_on_hangup: true,
         }
     }
 }
