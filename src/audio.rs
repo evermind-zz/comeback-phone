@@ -359,18 +359,16 @@ pub fn start(
                             *s = rq.pop_front().unwrap_or(0);
                         }
                     }
-                    if let Ok(guard) = mic_controls.mic_recorder.lock() {
-                        if let Some(rec) = guard.as_ref() {
+                    if let Ok(guard) = mic_controls.mic_recorder.lock()
+                        && let Some(rec) = guard.as_ref() {
                             recorder::write_shared(rec, &pcm);
                         }
-                    }
-                    if let Ok(guard) = mic_controls.spk_recorder.lock() {
-                        if let Some(rec) = guard.as_ref() {
+                    if let Ok(guard) = mic_controls.spk_recorder.lock()
+                        && let Some(rec) = guard.as_ref() {
                             recorder::write_shared(rec, &spk_pcm);
                         }
-                    }
-                    if let Ok(guard) = mic_controls.mix_recorder.lock() {
-                        if let Some(rec) = guard.as_ref() {
+                    if let Ok(guard) = mic_controls.mix_recorder.lock()
+                        && let Some(rec) = guard.as_ref() {
                             let mut mix = [0i16; 160];
                             for i in 0..160 {
                                 let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
@@ -378,7 +376,6 @@ pub fn start(
                             }
                             recorder::write_shared(rec, &mix);
                         }
-                    }
                     let mut alaw = [0u8; 160];
                     codec::encode_pcm_to_alaw(&pcm, &mut alaw);
                     let _ = pcma_tx.try_send(alaw.to_vec());

@@ -14,8 +14,8 @@ const POS_SIGN_MASK: u8 = 0xD5;
 const NEG_SIGN_MASK: u8 = 0x55;
 
 fn search(val: i32, table: &[i32], size: usize) -> usize {
-    for i in 0..size {
-        if val <= table[i] {
+    for (i, &end) in table.iter().take(size).enumerate() {
+        if val <= end {
             return i;
         }
     }
@@ -32,7 +32,7 @@ pub fn pcm_to_alaw(sample: i16) -> u8 {
     };
     let seg = search(pcm, &SEG_END, SEG_END.len());
     if seg >= SEG_END.len() {
-        return (0x7F ^ mask) as u8;
+        return 0x7F ^ mask;
     }
     let mut aval = ((seg as i32) << 4) as u8;
     let mantissa = if seg < 2 {
@@ -98,15 +98,15 @@ mod tests {
     #[test]
     fn encode_decode_consistency() {
         let mut pcm = [0i16; 160];
-        for i in 0..160 {
-            pcm[i] = (i as i16) * 200 - 16000;
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            *sample = (i as i16) * 200 - 16000;
         }
         let mut alaw = [0u8; 160];
         encode_pcm_to_alaw(&pcm, &mut alaw);
         let mut out = [0i16; 160];
         decode_alaw_to_pcm(&alaw, &mut out);
-        for i in 0..160 {
-            assert!((out[i] - pcm[i]).abs() < 1024);
+        for (decoded, original) in out.iter().zip(pcm.iter()) {
+            assert!((decoded - original).abs() < 1024);
         }
     }
 

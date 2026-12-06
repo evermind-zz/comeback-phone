@@ -3,7 +3,6 @@ use comeback_phone::crypto::{encrypt_packet, decrypt_packet, ReplayWindow, Sessi
 use comeback_phone::protocol::{decode_one, encode, CtrlMessage};
 use comeback_phone::state::AppState;
 use comeback_phone::config::AppConfig;
-use crossbeam_channel::unbounded;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -52,16 +51,16 @@ async fn tcp_auth_flow_headless() {
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 1024];
-        let n = sock.read(&mut buf).await.unwrap();
+        let _n = sock.read(&mut buf).await.unwrap();
         // parse not strictly; just respond ok
-        let resp = format!(
+        let _resp = format!(
             "{}:{}",
             // netstring response
             0, 0
         );
         // build a proper netstring response
         let json = r#"{"response":true,"ok":true,"data":""}"#;
-        let ns = format!("{}:{} ,", json.len(), json).replace(" ,", ",");
+        let _ns = format!("{}:{} ,", json.len(), json).replace(" ,", ",");
         // simpler: standard netstring
         let ns = format!("{}:{},", json.len(), json);
         sock.write_all(ns.as_bytes()).await.unwrap();
@@ -105,12 +104,11 @@ async fn tcp_auth_flow_headless() {
     // wait for Connected event
     let mut connected = false;
     for _ in 0..50 {
-        if let Ok(ev) = event_rx.try_recv() {
-            if let ControlEvent::ConnStatus(comeback_phone::state::ConnStatus::Connected) = ev {
+        if let Ok(ev) = event_rx.try_recv()
+            && let ControlEvent::ConnStatus(comeback_phone::state::ConnStatus::Connected) = ev {
                 connected = true;
                 break;
             }
-        }
         sleep(Duration::from_millis(100)).await;
     }
     assert!(connected, "never connected");
@@ -119,12 +117,11 @@ async fn tcp_auth_flow_headless() {
     cmd_tx.send(ControlCmd::RequestAudioSession).unwrap();
     let mut got_session = false;
     for _ in 0..50 {
-        if let Ok(ev) = event_rx.try_recv() {
-            if let ControlEvent::Session(_) = ev {
+        if let Ok(ev) = event_rx.try_recv()
+            && let ControlEvent::Session(_) = ev {
                 got_session = true;
                 break;
             }
-        }
         sleep(Duration::from_millis(100)).await;
     }
     assert!(got_session, "no session received");

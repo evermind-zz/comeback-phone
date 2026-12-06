@@ -113,13 +113,11 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        if let Some(p) = Self::config_path() {
-            if let Ok(s) = std::fs::read_to_string(&p) {
-                if let Ok(c) = toml::from_str(&s) {
+        if let Some(p) = Self::config_path()
+            && let Ok(s) = std::fs::read_to_string(&p)
+                && let Ok(c) = toml::from_str(&s) {
                     return c;
                 }
-            }
-        }
         Self::default()
     }
 
@@ -190,11 +188,10 @@ pub fn store_password(password: &str) -> Result<(), keyring::Error> {
         Err(e) => {
             // Fallback for environments without a running Secret Service daemon
             // (e.g. headless Linux). The file is user-readable-only (0600).
-            if let Some(p) = fallback_secret_path() {
-                if write_fallback_file(&p, password) {
+            if let Some(p) = fallback_secret_path()
+                && write_fallback_file(&p, password) {
                     return Ok(());
                 }
-            }
             Err(e)
         }
     }
@@ -206,11 +203,10 @@ pub fn load_password() -> Result<String, keyring::Error> {
     {
         Ok(pw) if !pw.is_empty() => Ok(pw),
         res => {
-            if let Some(p) = fallback_secret_path() {
-                if let Some(pw) = read_password_file(&p) {
+            if let Some(p) = fallback_secret_path()
+                && let Some(pw) = read_password_file(&p) {
                     return Ok(pw);
                 }
-            }
             res
         }
     }

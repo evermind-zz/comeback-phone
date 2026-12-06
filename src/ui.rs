@@ -389,11 +389,10 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
             }
         });
 
-        if let Some(files) = &app.last_rec_dir {
-            if app.recording {
+        if let Some(files) = &app.last_rec_dir
+            && app.recording {
                 ui.small(format!("Recording: {}", files));
             }
-        }
 
         ui.separator();
         egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {

@@ -214,8 +214,8 @@ pub async fn run(
         loop {
             tokio::select! {
                 r = udp_udp.recv_from(&mut udp_buf) => {
-                    if let Ok((n, _)) = r {
-                        if let Some(sess) = &session_opt {
+                    if let Ok((n, _)) = r
+                        && let Some(sess) = &session_opt {
                             match decrypt_packet(&sess.keys, &sess.session_id, &udp_buf[..n], &mut replay) {
                                 Ok((_seq, _ts, payload)) => {
                                     let _ = spk_pcma_tx_udp.send(payload.to_vec()).await;
@@ -223,7 +223,6 @@ pub async fn run(
                                 Err(e) => tracing::debug!("net: udp decrypt failed: {}", e),
                             }
                         }
-                    }
                 }
                 _ = sleep(Duration::from_millis(100)) => {
                     // Check current value without waiting for change
@@ -246,11 +245,10 @@ pub async fn run(
     let mut session_rx_mic = session_rx.clone();
     tokio::spawn(async move {
         loop {
-            if let Ok(()) = session_rx_mic.changed().await {
-                if let Some(sess) = session_rx_mic.borrow().as_ref() {
+            if let Ok(()) = session_rx_mic.changed().await
+                && let Some(sess) = session_rx_mic.borrow().as_ref() {
                     let _ = session_update_tx.send(sess.clone());
                 }
-            }
         }
     });
 
@@ -284,7 +282,7 @@ pub async fn run(
                         continue;
                     }
                     seq_counter += 1;
-                    if seq_counter % 50 == 0 {
+                    if seq_counter.is_multiple_of(50) {
                         tracing::debug!("audio: sent {} mic packets", seq_counter);
                     }
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
@@ -563,11 +561,8 @@ pub async fn run(
                                     }
                                     Ok(n) => {
                                         read_buf.extend_from_slice(&tmp[..n]);
-                                        loop {
-                                            let (payload, consumed) = match decode_one_bytes(&read_buf) {
-                                                Some((p, c)) => (p.to_vec(), c),
-                                                None => break,
-                                            };
+                                        while let Some((payload, consumed)) = decode_one_bytes(&read_buf) {
+                                            let payload = payload.to_vec();
                                             read_buf.drain(..consumed);
                                             // Netstring framing stays untouched; only the payload
                                             // is decrypted when AEAD mode is active.
@@ -581,11 +576,10 @@ pub async fn run(
                                                 let _ = tcp_msg_tx_tcp.send(msg.clone()).await;
                                             }
                                             // Call-state resync response (has_call present)
-                                            if msg.has_call.is_some() {
-                                                if let Some(cs) = call_status_from_state(&msg) {
+                                            if msg.has_call.is_some()
+                                                && let Some(cs) = call_status_from_state(&msg) {
                                                     let _ = event_tx_tcp.send(ControlEvent::CallStatus(cs));
                                                 }
-                                            }
                                             // Forward events to event task
                                             if msg.event == Some(true) {
                                                 if let Some(cs) = map_call_event(&msg) {
@@ -618,9 +612,9 @@ pub async fn run(
                                     // Process session messages from TCP
                                     Some(msg) = tcp_msg_rx_sess.recv() => {
                                         tracing::debug!("net: session mgr: got session msg");
-                                        if let Some(sid_hex) = &msg.session_id {
-                                            if let Ok(sid_bytes) = hex_decode(sid_hex) {
-                                                if sid_bytes.len() == SESSION_ID_LEN {
+                                        if let Some(sid_hex) = &msg.session_id
+                                            && let Ok(sid_bytes) = hex_decode(sid_hex)
+                                                && sid_bytes.len() == SESSION_ID_LEN {
                                                     let mut sid = [0u8; SESSION_ID_LEN];
                                                     sid.copy_from_slice(&sid_bytes);
                                                     let port = msg.udp_port.unwrap_or(DEFAULT_UDP_PORT);
@@ -680,8 +674,6 @@ pub async fn run(
                                                     let _ = event_tx_sess.send(ControlEvent::Session(sess));
                                                     tracing::debug!("net: session mgr: session stored");
                                                 }
-                                            }
-                                        }
                                     }
                                     // Process commands
                                     Some(cmd) = cmd_rx_sess.recv() => {
@@ -816,7 +808,7 @@ pub async fn run(
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
-    if s.len() % 2 != 0 { return Err(()); }
+    if !s.len().is_multiple_of(2) { return Err(()); }
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))

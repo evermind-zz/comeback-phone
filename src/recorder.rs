@@ -20,11 +20,10 @@ pub fn shared(rec: WavRecorder) -> SharedRecorder {
 
 /// Lock the shared recorder and append samples. No-op if already finalized.
 pub fn write_shared(shared: &SharedRecorder, samples: &[i16]) {
-    if let Ok(mut guard) = shared.lock() {
-        if let Some(rec) = guard.as_mut() {
+    if let Ok(mut guard) = shared.lock()
+        && let Some(rec) = guard.as_mut() {
             let _ = rec.write_samples(samples);
         }
-    }
 }
 
 /// Finalize the recording (flush + patch header). Returns bytes written.

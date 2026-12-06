@@ -128,13 +128,11 @@ fn main() {
     }
 
     let mut config = AppConfig::load();
-    if let Some(p) = &cli.config {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            if let Ok(c) = toml::from_str(&s) {
+    if let Some(p) = &cli.config
+        && let Ok(s) = std::fs::read_to_string(p)
+            && let Ok(c) = toml::from_str(&s) {
                 config = c;
             }
-        }
-    }
     if cli.no_auto_connect {
         config.auto_connect = false;
     }
@@ -396,13 +394,12 @@ fn run_headless(
             }
             _ => {}
         }
-        if *conn == ConnStatus::Connected && !*dial_sent {
-            if let Some(num) = &auto_dial {
+        if *conn == ConnStatus::Connected && !*dial_sent
+            && let Some(num) = &auto_dial {
                 println!("STATUS: auto-dialing {}", num);
                 let _ = cmd_tx.send(ControlCmd::Dial(num.clone()));
                 *dial_sent = true;
             }
-        }
     };
 
     if let Some(secs) = run_secs {
@@ -459,13 +456,12 @@ fn run_headless(
                 } else {
                     println!("STATUS: {}", conn.label());
                 }
-                if conn == ConnStatus::Connected && !dial_sent {
-                    if let Some(num) = &auto_dial {
+                if conn == ConnStatus::Connected && !dial_sent
+                    && let Some(num) = &auto_dial {
                         println!("STATUS: auto-dialing {}", num);
                         let _ = tx_events.send(ControlCmd::Dial(num.clone()));
                         dial_sent = true;
                     }
-                }
             }
         });
 
@@ -575,32 +571,29 @@ fn run_headless(
     let _ = cmd_tx.send(ControlCmd::Shutdown);
     std::thread::sleep(std::time::Duration::from_millis(300));
     drop(audio_handles);
-    if let Some(rec) = &spk_recorder {
-        if let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
+    if let Some(rec) = &spk_recorder
+        && let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
             println!(
                 "STATUS: speaker recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
                 bytes as f64 / 16000.0
             );
         }
-    }
-    if let Some(rec) = &mic_recorder {
-        if let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
+    if let Some(rec) = &mic_recorder
+        && let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
             println!(
                 "STATUS: mic recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
                 bytes as f64 / 16000.0
             );
         }
-    }
-    if let Some(rec) = &mix_recorder {
-        if let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
+    if let Some(rec) = &mix_recorder
+        && let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
             println!(
                 "STATUS: mix recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
                 bytes as f64 / 16000.0
             );
         }
-    }
     rt.shutdown_background();
 }
