@@ -122,28 +122,63 @@ impl AppConfig {
     }
 }
 
-fn fallback_password_path() -> Option<PathBuf> {
+fn fallback_secret_path() -> Option<PathBuf> {
     let pd = ProjectDirs::from("com.github", "evermind-zz", "comeback-phone")?;
-    Some(pd.config_dir().join("password"))
+    Some(pd.config_dir().join("server_credentials"))
+}
+
+fn write_fallback_file(path: &std::path::Path, password: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+        // Lock down the directory too, so other users cannot list it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    if std::fs::write(path, password).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    // On Windows the user profile directory is ACL'd to the user by default,
+    // and the OS keyring is always available, so this fallback rarely triggers.
+    true
+}
+
+fn read_password_file(path: &std::path::Path) -> Option<String> {
+    let pw = std::fs::read_to_string(path).ok()?;
+    let pw = pw.trim_end_matches(&['\r', '\n'][..]).to_string();
+    (!pw.is_empty()).then_some(pw)
 }
 
 pub fn store_password(password: &str) -> Result<(), keyring::Error> {
+    if password.is_empty() {
+        delete_password();
+        return Ok(());
+    }
     match keyring::Entry::new("comeback-phone", "server_password")
         .and_then(|e| e.set_password(password))
     {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Keyring won the race: remove any plaintext fallback copy so
+            // the secret lives in exactly one place.
+            if let Some(p) = fallback_secret_path() {
+                let _ = std::fs::remove_file(p);
+            }
+            Ok(())
+        }
         Err(e) => {
-            // Fallback for Linux environments without a running Secret Service daemon.
-            if let Some(p) = fallback_password_path() {
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::write(&p, password).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-                    }
+            // Fallback for environments without a running Secret Service daemon
+            // (e.g. headless Linux). The file is user-readable-only (0600).
+            if let Some(p) = fallback_secret_path() {
+                if write_fallback_file(&p, password) {
                     return Ok(());
                 }
             }
@@ -158,12 +193,9 @@ pub fn load_password() -> Result<String, keyring::Error> {
     {
         Ok(pw) if !pw.is_empty() => Ok(pw),
         res => {
-            if let Some(p) = fallback_password_path() {
-                if let Ok(pw) = std::fs::read_to_string(&p) {
-                    let pw = pw.trim_end_matches(&['\r', '\n'][..]).to_string();
-                    if !pw.is_empty() {
-                        return Ok(pw);
-                    }
+            if let Some(p) = fallback_secret_path() {
+                if let Some(pw) = read_password_file(&p) {
+                    return Ok(pw);
                 }
             }
             res
@@ -175,7 +207,7 @@ pub fn delete_password() {
     if let Ok(entry) = keyring::Entry::new("comeback-phone", "server_password") {
         let _ = entry.delete_credential();
     }
-    if let Some(p) = fallback_password_path() {
+    if let Some(p) = fallback_secret_path() {
         let _ = std::fs::remove_file(p);
     }
 }
