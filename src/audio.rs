@@ -47,14 +47,14 @@ impl AudioControls {
         }
     }
 
-    pub fn with_noise_cancel(mut self, enabled: bool, strength: f32) -> Self {
+    pub fn with_noise_cancel(self, enabled: bool, strength: f32) -> Self {
         self.noise_cancel.store(enabled, Ordering::Relaxed);
         self.noise_strength
             .store(strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         self
     }
 
-    pub fn with_echo_cancel(mut self, enabled: bool) -> Self {
+    pub fn with_echo_cancel(self, enabled: bool) -> Self {
         self.echo_cancel.store(enabled, Ordering::Relaxed);
         self
     }
@@ -67,7 +67,7 @@ impl AudioControls {
         self.echo_cancel.load(Ordering::Relaxed)
     }
 
-    pub fn with_agc(mut self, enabled: bool) -> Self {
+    pub fn with_agc(self, enabled: bool) -> Self {
         self.agc.store(enabled, Ordering::Relaxed);
         self
     }
@@ -80,7 +80,7 @@ impl AudioControls {
         self.agc.load(Ordering::Relaxed)
     }
 
-    pub fn with_silence_gate(mut self, enabled: bool) -> Self {
+    pub fn with_silence_gate(self, enabled: bool) -> Self {
         self.silence_gate.store(enabled, Ordering::Relaxed);
         self
     }

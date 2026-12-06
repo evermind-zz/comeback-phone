@@ -224,7 +224,7 @@ fn nonce_from_seq(seq: u64) -> Nonce {
     let mut n = [0u8; NONCE_LEN];
     n[..SEQ_LEN].copy_from_slice(&seq.to_be_bytes());
     // remaining 4 bytes stay zero
-    Nonce::from_slice(&n).clone()
+    Nonce::from(n)
 }
 
 fn build_header(session_id: &[u8; SESSION_ID_LEN], seq: u64, ts: u64) -> Vec<u8> {

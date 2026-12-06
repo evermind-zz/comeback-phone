@@ -1,8 +1,7 @@
 //! Streaming resamplers built on `rubato`.
 
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler, Sample};
-use std::error::Error;
+use rubato::{Fft, FixedSync, Resampler};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResampleError {

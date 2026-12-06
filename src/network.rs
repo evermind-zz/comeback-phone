@@ -7,7 +7,7 @@ use crate::crypto::{
     encrypt_packet, kx_server_tag, KxClient, ReplayWindow, StrictSeq, SessionKeys,
     AUDIO_PAYLOAD, KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
 };
-use crate::protocol::{decode_one, decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes, encode_tcp_audio_frame, from_json, to_json, CtrlMessage};
+use crate::protocol::{decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes, encode_tcp_audio_frame, from_json, to_json, CtrlMessage};
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
 use std::net::SocketAddr;
@@ -178,7 +178,7 @@ fn hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
 }
 
 pub async fn run(
-    mut cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
+    cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
     event_tx: crossbeam_channel::Sender<ControlEvent>,
     mic_pcma_rx: mpsc::Receiver<Vec<u8>>,
     spk_pcma_tx: mpsc::Sender<Vec<u8>>,
@@ -197,13 +197,6 @@ pub async fn run(
         }
     };
     std_udp.set_nonblocking(true).ok();
-    let udp = match UdpSocket::from_std(std_udp.try_clone().expect("udp clone")) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = event_tx.send(ControlEvent::Log(format!("udp convert failed: {}", e)));
-            return;
-        }
-    };
     let udp_std = std_udp; // keep for cloning
     tracing::debug!("net: UDP socket bound");
 
@@ -211,10 +204,9 @@ pub async fn run(
     let (session_tx, session_rx) = watch::channel(None::<SessionInfo>);
 
     // Spawn persistent UDP receive task
-    let event_tx_udp = event_tx.clone();
     let spk_pcma_tx_udp = spk_pcma_tx.clone();
     let udp_udp = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: udp task: convert failed: {}", e); return; } };
-    let mut session_rx_udp = session_rx.clone();
+    let session_rx_udp = session_rx.clone();
     tokio::spawn(async move {
         let mut udp_buf = [0u8; READ_BUF];
         let mut replay = ReplayWindow::new();
@@ -325,7 +317,7 @@ pub async fn run(
     // keeping seq state per session so the server replay window stays valid.
     {
         let spk_pcma_tx_tcp = spk_pcma_tx.clone();
-        let mut session_rx_tcp = session_rx.clone();
+        let session_rx_tcp = session_rx.clone();
         let event_tx_tcp_audio = event_tx.clone();
         tokio::spawn(async move {
             let mut tcp_mic_rx = tcp_mic_rx;
@@ -417,7 +409,7 @@ pub async fn run(
         let cmd = cmd_rx.try_recv();
         match cmd {
             Ok(ControlCmd::Connect) => { tracing::debug!("net: got Connect cmd"); }
-            Ok(ControlCmd::Shutdown) => { should_run = false; break; }
+            Ok(ControlCmd::Shutdown) => { break; }
             Ok(_) => { continue; }
             Err(_) => {
                 sleep(Duration::from_millis(50)).await;
@@ -618,10 +610,9 @@ pub async fn run(
                         let state_sess = state.clone();
                         let mut wr_sess = wr;
                         let session_tx_sess = session_tx.clone();
-                        let mut session_rx_sess = session_rx.clone();
+                        let session_rx_sess = session_rx.clone();
                         let crypto_sess = crypto.clone();
                         tokio::spawn(async move {
-                            let mut session_opt: Option<SessionInfo> = None;
                             loop {
                                 tokio::select! {
                                     // Process session messages from TCP
@@ -685,7 +676,6 @@ pub async fn run(
                                                         server_host: host,
                                                         transport,
                                                     };
-                                                    session_opt = Some(sess.clone());
                                                     let _ = session_tx_sess.send(Some(sess.clone()));
                                                     let _ = event_tx_sess.send(ControlEvent::Session(sess));
                                                     tracing::debug!("net: session mgr: session stored");
@@ -753,19 +743,15 @@ pub async fn run(
                                     // Periodic session update check
                                     _ = sleep(Duration::from_millis(100)) => {
                                         // Check current value without waiting for change
-                                        if let Some(sess) = session_rx_sess.borrow().as_ref() {
-                                            session_opt = Some(sess.clone());
-                                        }
+                                        let _ = session_rx_sess.borrow();
                                     }
                                 }
                             }
                         });
 
                         // Main task: handle commands from UI and watch for TCP disconnect
-                        let mut peer_closed = false;
                         loop {
                             if tcp_closed_rx.try_recv().is_ok() {
-                                peer_closed = true;
                                 let _ = cmd_tx_sess.send(ControlCmd::Disconnect).await;
                                 let _ = session_tx.send(None);
                                 let _ = event_tx.send(ControlEvent::CallStatus(CallStatus::Ready));
@@ -803,9 +789,7 @@ pub async fn run(
                             }
                             sleep(Duration::from_millis(10)).await;
                         }
-                        if peer_closed {
-                            retry_delay = Duration::from_secs(1);
-                        }
+                        retry_delay = Duration::from_secs(1);
                 }
                 Err(e) => {
                     let _ = event_tx.send(ControlEvent::Log(format!("connect failed: {}", e)));
