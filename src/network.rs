@@ -267,6 +267,7 @@ pub async fn run(
     // A single seq counter feeds both transports so the server replay window
     // stays consistent if the transport changes mid-session.
     let (tcp_mic_tx, tcp_mic_rx) = mpsc::channel::<Vec<u8>>(64);
+    let state_mic = state.clone();
     tokio::spawn(async move {
         let mut mic_pcma_rx = mic_pcma_rx;
         let mut seq_counter: u64 = 0;
@@ -282,6 +283,14 @@ pub async fn run(
                 // Get current session
                 let session_opt = session_mic.lock().await.clone();
                 if let Some(sess) = session_opt {
+                    // Do not stream audio while no call is active. Otherwise the
+                    // frames queue up in the server socket (the server only
+                    // reads during a call) and a later call starts with a stale
+                    // backlog and wrong timing.
+                    let in_call = state_mic.lock().await.in_call();
+                    if !in_call {
+                        continue;
+                    }
                     seq_counter += 1;
                     if seq_counter % 50 == 0 {
                         tracing::debug!("audio: sent {} mic packets", seq_counter);
