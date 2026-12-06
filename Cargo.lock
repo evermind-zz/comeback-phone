@@ -561,40 +561,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "comeback-phone"
-version = "0.2.0"
-dependencies = [
- "audioadapter-buffers",
- "bytes",
- "chacha20poly1305",
- "clap",
- "cpal",
- "crossbeam-channel",
- "directories",
- "eframe",
- "egui",
- "hkdf",
- "keyring",
- "parking_lot",
- "rand",
- "ringbuf",
- "rubato",
- "rustyline",
- "serde",
- "serde_json",
- "sha2",
- "sonora",
- "sonora-agc2",
- "sonora-simd",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "x25519-dalek",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -930,6 +896,40 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "comeback-phone"
+version = "0.2.0"
+dependencies = [
+ "audioadapter-buffers",
+ "bytes",
+ "chacha20poly1305",
+ "clap",
+ "cpal",
+ "crossbeam-channel",
+ "directories",
+ "eframe",
+ "egui",
+ "hkdf",
+ "keyring",
+ "parking_lot",
+ "rand",
+ "ringbuf",
+ "rubato",
+ "rustyline",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sonora",
+ "sonora-agc2",
+ "sonora-simd",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "x25519-dalek",
 ]
 
 [[package]]
