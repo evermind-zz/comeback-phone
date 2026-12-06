@@ -30,9 +30,9 @@ ctrl_tcp_aead   yes
 # Must be outside the Baresip RTP port range (e.g. 10000-20000)
 netaudio_listen 0.0.0.0
 netaudio_port   5000
-# Optional TCP audio fallback (0 = disabled). The dialer selects the
-# transport with its audio_transport setting (udp|tcp, default udp).
-netaudio_tcp_port 5001
+# Optional TCP audio fallback on the same port (TCP and UDP port namespaces
+# are independent, so sharing the number is fine). 0 or unset = disabled.
+netaudio_tcp_port 5000
 netaudio_session_grace_sec 30
 
 # --- SIP / FRITZ!Box ---

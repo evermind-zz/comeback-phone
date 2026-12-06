@@ -24,7 +24,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_UDP_PORT: u16 = 5000;
-const DEFAULT_TCP_AUDIO_PORT: u16 = 5001;
+const DEFAULT_TCP_AUDIO_PORT: u16 = 5000;
 
 /// Control-channel codec. Keys are derived from the ephemeral X25519 shared
 /// secret and the `session_id` returned by the server. The password is only
@@ -420,17 +420,15 @@ pub async fn run(
         let mut attempt = 0;
         'conn: loop {
             attempt += 1;
-            let (host, tcp_port, udp_port, password, aead_enabled) = {
+            let (host, tcp_port, password, aead_enabled) = {
                 let st = state.lock().await;
                 (
                     st.config.server_host.clone(),
                     st.config.tcp_port,
-                    st.config.udp_port,
                     st.password.clone(),
                     st.config.ctrl_tcp_aead,
                 )
             };
-            let _ = udp_port; // audio port comes from the session response
             let crypto = Arc::new(SyncMutex::new(CtrlCrypto::new(aead_enabled)));
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connecting));
 

@@ -95,7 +95,7 @@ ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass   <password>
 netaudio_listen 0.0.0.0
 netaudio_port   5000
-netaudio_tcp_port 5001
+netaudio_tcp_port 5000
 netaudio_session_grace_sec 30
 ```
 

@@ -36,7 +36,6 @@ pub enum AudioTransport {
 pub struct AppConfig {
     pub server_host: String,
     pub tcp_port: u16,
-    pub udp_port: u16,
     pub mic_device: Option<String>,
     pub spk_device: Option<String>,
     #[serde(default = "default_volume")]
@@ -87,7 +86,6 @@ impl Default for AppConfig {
         Self {
             server_host: "127.0.0.1".into(),
             tcp_port: 4444,
-            udp_port: 5000,
             mic_device: None,
             spk_device: None,
             mic_volume: 1.0,

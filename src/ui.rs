@@ -84,10 +84,6 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 ui.add(egui::DragValue::new(&mut st.config.tcp_port));
             });
             ui.horizontal(|ui| {
-                ui.label("UDP port:");
-                ui.add(egui::DragValue::new(&mut st.config.udp_port));
-            });
-            ui.horizontal(|ui| {
                 ui.label("Audio transport:");
                 let before = st.config.audio_transport;
                 egui::ComboBox::from_id_salt("audio_transport")
