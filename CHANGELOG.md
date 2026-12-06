@@ -2,6 +2,13 @@
 
 ## 0.3.0 (unreleased)
 
+- Optional TCP audio transport: `[len:2 BE]`-prefixed AEAD frames on a
+  dedicated connection (`netaudio_tcp_port`, `TCP_NODELAY`, small buffers).
+  Selected per dialer via `audio_transport` (`udp` default, `tcp`), with
+  automatic fallback to UDP when the server offers no TCP port. Both
+  directions share one length-prefixed stream; reconnects keep seq state per
+  session.
+
 - Unified AEAD framing for control and audio: the netstring payload on TCP is
   now the same `[version][session_id][seq][ts][ciphertext][tag]` frame used for
   UDP audio, so the netstring parser itself is unchanged.

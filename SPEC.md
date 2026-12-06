@@ -46,16 +46,18 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 After TCP auth, client sends `get_audio_session`. The server generates a
 fresh 16-byte `session_id` and derives the audio keys locally from the
 X25519 shared secret (HKDF-SHA256, labels `audio_c2s`/`audio_s2c`); keys are
-never transmitted. The response carries only the session id and UDP port:
+never transmitted. The response carries the session id, the UDP port and the
+TCP audio port (0 when TCP audio is disabled on the server):
 ```
 {"response":true,"ok":true,
  "session_id":"<32 hex chars>",
- "udp_port":<port>}
+ "udp_port":<port>,
+ "tcp_port":<port>}
 ```
 (Legacy plaintext mode instead returns `session_key_tx`/`session_key_rx` as
 hex; both ends must use the same mode.)
 
-## 5. UDP Audio Packet Format
+## 5. Audio Packet Format (UDP datagram or TCP frame payload)
 
 ```
 [version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext:160][tag:16]
@@ -64,7 +66,11 @@ hex; both ends must use the same mode.)
 - Nonce: seq (8 bytes BE) + 4 zero bytes.
 - AAD: header (version+sid+seq+timestamp) = 33 bytes.
 - Algorithm: ChaCha20-Poly1305 (IETF).
-- Replay window: 128 packets.
+- Replay window: 128 packets (UDP) / strictly increasing (TCP).
+- TCP framing: `[len:2 BE]` prefix per frame on a dedicated connection
+  (`netaudio_tcp_port`, 0 = disabled); `TCP_NODELAY`, small socket buffers.
+  The dialer selects the transport; it falls back to UDP when the server
+  offers no TCP port.
 
 ## 6. Audio Format
 
@@ -80,7 +86,8 @@ hex; both ends must use the same mode.)
 ## 7. Server Modules
 
 - `ctrl_tcp`: auth gate, session, events.
-- `netaudio`: UDP listener on dedicated port, session keys, PCMA conversion, AEAD.
+- `netaudio`: UDP listener on dedicated port, optional TCP audio listener,
+  session keys, PCMA conversion, AEAD.
 
 Config:
 ```
@@ -88,6 +95,7 @@ ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass   <password>
 netaudio_listen 0.0.0.0
 netaudio_port   5000
+netaudio_tcp_port 5001
 netaudio_session_grace_sec 30
 ```
 

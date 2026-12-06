@@ -88,6 +88,24 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 ui.add(egui::DragValue::new(&mut st.config.udp_port));
             });
             ui.horizontal(|ui| {
+                ui.label("Audio transport:");
+                let before = st.config.audio_transport;
+                egui::ComboBox::from_id_salt("audio_transport")
+                    .selected_text(match st.config.audio_transport {
+                        crate::config::AudioTransport::Udp => "UDP",
+                        crate::config::AudioTransport::Tcp => "TCP",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut st.config.audio_transport, crate::config::AudioTransport::Udp, "UDP (default)");
+                        ui.selectable_value(&mut st.config.audio_transport, crate::config::AudioTransport::Tcp, "TCP (needs server netaudio_tcp_port)");
+                    });
+                if st.config.audio_transport != before {
+                    let t = st.config.audio_transport;
+                    let _ = st.config.save();
+                    st.log(format!("audio transport set to {:?} (reconnect to apply)", t));
+                }
+            });
+            ui.horizontal(|ui| {
                 ui.label("Password:");
                 ui.add(egui::TextEdit::singleline(&mut st.password).password(true));
             });

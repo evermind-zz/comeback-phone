@@ -1,6 +1,6 @@
 //! Shared application state.
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AudioTransport};
 use crate::crypto::SessionKeys;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -31,7 +31,11 @@ pub struct SessionInfo {
     pub session_id: [u8; 16],
     pub keys: SessionKeys,
     pub server_udp_port: u16,
+    pub server_tcp_port: Option<u16>,
     pub server_host: String,
+    /// Effective audio transport for this session (TCP only if both
+    /// the config requests it and the server advertised a TCP port).
+    pub transport: AudioTransport,
 }
 
 pub struct AppState {

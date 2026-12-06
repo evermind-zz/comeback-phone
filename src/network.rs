@@ -1,19 +1,21 @@
 //! TCP control + UDP audio tasks with reconnection.
 
+use crate::config::AudioTransport;
 use crate::control::{ControlCmd, ControlEvent};
 use crate::crypto::{
     decrypt_frame, decrypt_packet, derive_all_keys, derive_kx_auth_key, encrypt_frame,
     encrypt_packet, kx_server_tag, KxClient, ReplayWindow, StrictSeq, SessionKeys,
-    KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
+    AUDIO_PAYLOAD, KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
 };
-use crate::protocol::{decode_one, decode_one_bytes, encode, encode_bytes, from_json, to_json, CtrlMessage};
+use crate::protocol::{decode_one, decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes, encode_tcp_audio_frame, from_json, to_json, CtrlMessage};
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use std::net::UdpSocket as StdUdpSocket;
@@ -22,6 +24,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_UDP_PORT: u16 = 5000;
+const DEFAULT_TCP_AUDIO_PORT: u16 = 5001;
 
 /// Control-channel codec. Keys are derived from the ephemeral X25519 shared
 /// secret and the `session_id` returned by the server. The password is only
@@ -95,6 +98,41 @@ async fn send_ctrl<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     let bytes = crypto.lock().seal(msg);
     wr.write_all(&bytes).await
+}
+
+/// Connect a TCP audio stream with low-latency socket options:
+/// no Nagle delay and small kernel buffers.
+async fn tcp_audio_connect(addr: &str) -> std::io::Result<TcpStream> {
+    let sock_addr: SocketAddr = addr
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let sock = TcpSocket::new_v4()?;
+    // Small buffers bound bufferbloat; one audio frame is ~211 bytes.
+    let _ = sock.set_recv_buffer_size(16 * 1024);
+    let _ = sock.set_send_buffer_size(16 * 1024);
+    let stream = sock.connect(sock_addr).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Read one length-prefixed TCP audio frame. Returns Ok(None) on clean EOF.
+async fn tcp_audio_read_frame(
+    rd: &mut OwnedReadHalf,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    loop {
+        if let Some((frame, consumed)) = decode_one_tcp_audio_frame(buf) {
+            let out = frame.to_vec();
+            buf.drain(..consumed);
+            return Ok(Some(out));
+        }
+        let mut tmp = [0u8; 1024];
+        let n = rd.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
 }
 
 /// Read netstrings until one decrypts to a control message.
@@ -225,6 +263,10 @@ pub async fn run(
     });
 
     let udp_mic = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: mic task: convert failed: {}", e); return; } };
+    // Channel carrying encrypted mic frames to the TCP audio task.
+    // A single seq counter feeds both transports so the server replay window
+    // stays consistent if the transport changes mid-session.
+    let (tcp_mic_tx, tcp_mic_rx) = mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
         let mut mic_pcma_rx = mic_pcma_rx;
         let mut seq_counter: u64 = 0;
@@ -234,7 +276,7 @@ pub async fn run(
                 let mut guard = session_mic_watch.lock().await;
                 *guard = Some(sess);
             }
-            
+
             let frame = mic_pcma_rx.recv().await;
             if let Some(frame) = frame {
                 // Get current session
@@ -248,20 +290,117 @@ pub async fn run(
                     let mut payload = [0u8; 160];
                     payload.copy_from_slice(&frame[..160.min(frame.len())]);
                     let pkt = encrypt_packet(&sess.keys, seq_counter, ts, &payload);
-                    let dest = format!("{}:{}", sess.server_host, sess.server_udp_port);
-                    if seq_counter <= 3 {
-                        tracing::debug!("net: mic task: sending audio to {}", dest);
-                    }
-                    if let Ok(addr) = dest.parse::<SocketAddr>() {
-                        match udp_mic.send_to(&pkt, addr).await {
-                            Ok(n) => { if seq_counter <= 3 { tracing::debug!("net: mic task: sent {} bytes to {}", n, addr); } }
-                            Err(e) => tracing::debug!("net: mic task: send_to failed: {}", e),
+                    if sess.transport == AudioTransport::Tcp {
+                        if tcp_mic_tx.try_send(pkt).is_err() {
+                            tracing::debug!("net: mic task: tcp audio channel full, dropping frame");
+                        }
+                    } else {
+                        let dest = format!("{}:{}", sess.server_host, sess.server_udp_port);
+                        if seq_counter <= 3 {
+                            tracing::debug!("net: mic task: sending audio to {}", dest);
+                        }
+                        if let Ok(addr) = dest.parse::<SocketAddr>() {
+                            match udp_mic.send_to(&pkt, addr).await {
+                                Ok(n) => { if seq_counter <= 3 { tracing::debug!("net: mic task: sent {} bytes to {}", n, addr); } }
+                                Err(e) => tracing::debug!("net: mic task: send_to failed: {}", e),
+                            }
                         }
                     }
                 }
             }
         }
     });
+
+    // Spawn persistent TCP audio task. Active only while the current session
+    // uses the TCP transport; otherwise it idles. Reconnects automatically,
+    // keeping seq state per session so the server replay window stays valid.
+    {
+        let spk_pcma_tx_tcp = spk_pcma_tx.clone();
+        let mut session_rx_tcp = session_rx.clone();
+        let event_tx_tcp_audio = event_tx.clone();
+        tokio::spawn(async move {
+            let mut tcp_mic_rx = tcp_mic_rx;
+            // (session_id, rx_seq) kept across reconnects within one session.
+            let mut seq_state: Option<([u8; SESSION_ID_LEN], StrictSeq)> = None;
+            loop {
+                let sess = session_rx_tcp.borrow().clone().filter(|s: &SessionInfo| s.transport == AudioTransport::Tcp);
+                let Some(sess) = sess else {
+                    seq_state = None;
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                if seq_state.as_ref().map(|(sid, _)| *sid != sess.session_id).unwrap_or(true) {
+                    seq_state = Some((sess.session_id, StrictSeq::new()));
+                }
+                let addr = format!("{}:{}", sess.server_host, sess.server_tcp_port.unwrap_or(DEFAULT_TCP_AUDIO_PORT));
+                let stream = match tcp_audio_connect(&addr).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!("net: tcp audio connect to {} failed ({}), retrying", addr, e);
+                        sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                };
+                tracing::debug!("net: tcp audio: connected to {}", addr);
+                let _ = event_tx_tcp_audio.send(ControlEvent::Log(format!("tcp audio connected: {}", addr)));
+                let (mut rd, mut wr) = stream.into_split();
+                let mut read_buf: Vec<u8> = Vec::new();
+                // I/O loop for this connection. Drops out on error/EOF or when
+                // the session no longer wants TCP, then reconnects if needed.
+                loop {
+                    let still_wanted = session_rx_tcp.borrow().as_ref()
+                        .map(|s: &SessionInfo| s.transport == AudioTransport::Tcp && s.session_id == sess.session_id)
+                        .unwrap_or(false);
+                    if !still_wanted {
+                        tracing::debug!("net: tcp audio: session changed, closing connection");
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        r = tcp_audio_read_frame(&mut rd, &mut read_buf) => {
+                            match r {
+                                Ok(Some(frame)) => {
+                                    let (_, state) = seq_state.as_mut().expect("seq state set");
+                                    match decrypt_frame(&sess.keys.rx_key, &sess.session_id, &frame) {
+                                        Ok((seq, _ts, pt)) if state.accept(seq) && pt.len() == AUDIO_PAYLOAD => {
+                                            let mut payload = [0u8; AUDIO_PAYLOAD];
+                                            payload.copy_from_slice(&pt);
+                                            let _ = spk_pcma_tx_tcp.send(payload.to_vec()).await;
+                                        }
+                                        Ok(_) => tracing::debug!("net: tcp audio: replay/length rejected"),
+                                        Err(e) => tracing::debug!("net: tcp audio decrypt failed: {}", e),
+                                    }
+                                }
+                                _ => {
+                                    tracing::debug!("net: tcp audio: read failed/EOF, reconnecting");
+                                    break;
+                                }
+                            }
+                        }
+                        m = tcp_mic_rx.recv() => {
+                            match m {
+                                Some(pkt) => {
+                                    match encode_tcp_audio_frame(&pkt) {
+                                        Some(out) => {
+                                            if wr.write_all(&out).await.is_err() {
+                                                tracing::debug!("net: tcp audio: write failed, reconnecting");
+                                                break;
+                                            }
+                                        }
+                                        None => tracing::debug!("net: tcp audio: oversized frame dropped"),
+                                    }
+                                }
+                                None => {
+                                    // Mic task gone; nothing left to send.
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Outer loop: wait for connect commands / run connection
     while should_run {
@@ -487,7 +626,21 @@ pub async fn run(
                                                     let mut sid = [0u8; SESSION_ID_LEN];
                                                     sid.copy_from_slice(&sid_bytes);
                                                     let port = msg.udp_port.unwrap_or(DEFAULT_UDP_PORT);
-                                                    let host = state_sess.lock().await.config.server_host.clone();
+                                                    let tcp_port = msg.tcp_port.filter(|p| *p != 0);
+                                                    let st = state_sess.lock().await;
+                                                    let host = st.config.server_host.clone();
+                                                    let want_tcp = st.config.audio_transport == AudioTransport::Tcp;
+                                                    drop(st);
+                                                    // TCP only if requested and the server listens
+                                                    // for it; otherwise fall back to UDP.
+                                                    let transport = if want_tcp && tcp_port.is_some() {
+                                                        AudioTransport::Tcp
+                                                    } else {
+                                                        if want_tcp {
+                                                            tracing::debug!("net: session mgr: server has no TCP audio port, using UDP");
+                                                        }
+                                                        AudioTransport::Udp
+                                                    };
                                                     // AEAD mode derives audio keys locally; legacy mode
                                                     // still uses the hex keys supplied by the server.
                                                     let (tx_key, rx_key) = {
@@ -521,7 +674,9 @@ pub async fn run(
                                                             rx_key,
                                                         },
                                                         server_udp_port: port,
+                                                        server_tcp_port: tcp_port,
                                                         server_host: host,
+                                                        transport,
                                                     };
                                                     session_opt = Some(sess.clone());
                                                     let _ = session_tx_sess.send(Some(sess.clone()));

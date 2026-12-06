@@ -36,6 +36,8 @@ pub struct CtrlMessage {
     #[serde(default)]
     pub udp_port: Option<u16>,
     #[serde(default)]
+    pub tcp_port: Option<u16>,
+    #[serde(default)]
     pub has_call: Option<bool>,
     #[serde(default)]
     pub call_state: Option<String>,
@@ -93,6 +95,40 @@ pub fn decode_one_bytes(buf: &[u8]) -> Option<(&[u8], usize)> {
     Some((&buf[colon + 1..colon + 1 + len], total))
 }
 
+/// Length prefix for TCP audio frames: 2-byte big-endian frame length,
+/// followed by one AEAD audio frame (same layout as a UDP datagram).
+pub const TCP_AUDIO_LEN_LEN: usize = 2;
+/// Upper bound for a single TCP audio frame (audio frames are ~209 bytes).
+pub const TCP_AUDIO_MAX_FRAME: usize = 2048;
+
+/// Encode one length-prefixed TCP audio frame. Returns None if oversized.
+pub fn encode_tcp_audio_frame(frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.is_empty() || frame.len() > TCP_AUDIO_MAX_FRAME {
+        return None;
+    }
+    let mut out = Vec::with_capacity(TCP_AUDIO_LEN_LEN + frame.len());
+    out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    out.extend_from_slice(frame);
+    Some(out)
+}
+
+/// Try to decode one length-prefixed TCP audio frame.
+/// Returns (frame, consumed bytes) if a complete frame is buffered.
+pub fn decode_one_tcp_audio_frame(buf: &[u8]) -> Option<(&[u8], usize)> {
+    if buf.len() < TCP_AUDIO_LEN_LEN {
+        return None;
+    }
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if len == 0 || len > TCP_AUDIO_MAX_FRAME {
+        return None;
+    }
+    let total = TCP_AUDIO_LEN_LEN + len;
+    if buf.len() < total {
+        return None;
+    }
+    Some((&buf[TCP_AUDIO_LEN_LEN..total], total))
+}
+
 /// Encode a message as a netstring.
 pub fn encode(msg: &CtrlMessage) -> Vec<u8> {
     encode_bytes(&to_json(msg))
@@ -104,6 +140,28 @@ pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
     let msg = from_json(payload)?;
     Some((msg, consumed))
 }
+
+    #[test]
+    fn tcp_audio_frame_roundtrip() {
+        let frame = vec![0xABu8; 209];
+        let enc = encode_tcp_audio_frame(&frame).unwrap();
+        assert_eq!(enc.len(), 2 + 209);
+        assert_eq!(&enc[..2], &[0x00, 0xD1]);
+        let (dec, consumed) = decode_one_tcp_audio_frame(&enc).unwrap();
+        assert_eq!(consumed, enc.len());
+        assert_eq!(dec, &frame[..]);
+    }
+
+    #[test]
+    fn tcp_audio_frame_partial_and_invalid() {
+        let frame = vec![1u8; 100];
+        let enc = encode_tcp_audio_frame(&frame).unwrap();
+        assert!(decode_one_tcp_audio_frame(&enc[..50]).is_none());
+        assert!(decode_one_tcp_audio_frame(&[0x00, 0x00, 0x01]).is_none());
+        assert!(decode_one_tcp_audio_frame(&[0x10, 0x00]).is_none());
+        assert!(encode_tcp_audio_frame(&[]).is_none());
+        assert!(encode_tcp_audio_frame(&vec![0u8; TCP_AUDIO_MAX_FRAME + 1]).is_none());
+    }
 
 #[cfg(test)]
 mod tests {

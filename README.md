@@ -9,7 +9,7 @@ The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.
 | Channel | Protocol & Port | Encryption | Notes |
 |---|---|---|---|
 | **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | X25519 handshake, then password `auth` inside the encrypted channel. VPN still recommended. See "Unified AEAD framing" below. |
-| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the X25519 bootstrap secret, never sent over the wire. Header is AAD; 64-bit sequence number prevents replay. |
+| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (default) or TCP `5001` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the X25519 bootstrap secret, never sent over the wire. Header is AAD; sequence numbers prevent replay (128-packet window on UDP, strictly increasing on TCP). Select via `audio_transport` (`udp`/`tcp`); TCP carries `[len:2 BE]`-prefixed frames with `TCP_NODELAY` and small buffers. |
 | **Baresip ↔ SIP PBX/Provider** | SIP (UDP/TCP `5060`) + RTP | Depends on PBX (unencrypted UDP/RTP by default on LAN) | Handled directly by Baresip; `netaudio_port` must stay outside Baresip's RTP port range. |
 
 ### Control message example
@@ -20,12 +20,19 @@ The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.
 
 Netstring framed: `<len>:{json},`.
 
-### Audio packet format (UDP)
+### Audio packet format (UDP datagram or TCP frame payload)
 
 ```
 [version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext:160][tag:16]
 ```
 Nonce = `seq` (8 bytes BE) + 4 zero bytes. AAD = header (`version` + `session_id` + `seq` + `timestamp`).
+
+On UDP the frame is the whole datagram. On TCP each frame is prefixed with its
+length (`[len:2 BE]`) and sent over a dedicated connection with `TCP_NODELAY`.
+The dialer selects the transport with `audio_transport = "udp"|"tcp"`
+(`config.toml`, Settings, or `--audio-transport`); the server listens on TCP
+only if `netaudio_tcp_port` is set (0 = disabled). If TCP is requested but the
+server offers no TCP port, the dialer falls back to UDP.
 
 ### Unified AEAD framing (`ctrl_tcp_aead`)
 
@@ -88,10 +95,13 @@ ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass <strong-password>
 netaudio_listen 0.0.0.0
 netaudio_port 5000
+netaudio_tcp_port 5001
 netaudio_session_grace_sec 30
 ```
 
-Ensure `netaudio_port` is outside the Baresip RTP port range.
+Ensure `netaudio_port` is outside the Baresip RTP port range. `netaudio_tcp_port`
+is optional (0 or unset disables TCP audio); the dialer selects the transport
+via `audio_transport` and falls back to UDP when the server offers no TCP port.
 
 ## Deployment (embedded)
 
@@ -105,6 +115,7 @@ Ensure `netaudio_port` is outside the Baresip RTP port range.
 
 - TCP 4444 (control) — VPN interface only.
 - UDP 5000 (audio) — VPN interface only.
+- TCP 5001 (audio fallback, only if `netaudio_tcp_port` is enabled) — VPN interface only.
 - Preserve existing Docker chains; do not flush.
 
 ## Audio processing

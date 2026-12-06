@@ -22,6 +22,16 @@ fn default_true_bool() -> bool {
     true
 }
 
+/// Audio transport between dialer and Baresip. UDP is the default;
+/// TCP avoids head-of-line blocking issues on lossy paths but adds latency.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioTransport {
+    #[default]
+    Udp,
+    Tcp,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
     pub server_host: String,
@@ -34,6 +44,10 @@ pub struct AppConfig {
     #[serde(default = "default_volume")]
     pub spk_volume: f32,
     pub ui_dark: bool,
+    /// Audio transport for the media stream. The server must listen on TCP
+    /// (`netaudio_tcp_port`) for `Tcp` to work; falls back to UDP otherwise.
+    #[serde(default)]
+    pub audio_transport: AudioTransport,
     /// Encrypt and authenticate the TCP control channel with ChaCha20-Poly1305.
     /// Both the comeback-phone and Baresip must agree on this setting.
     #[serde(default)]
@@ -79,6 +93,7 @@ impl Default for AppConfig {
             mic_volume: 1.0,
             spk_volume: 1.0,
             ui_dark: true,
+            audio_transport: AudioTransport::default(),
             ctrl_tcp_aead: true,
             auto_connect: true,
             noise_cancel: true,

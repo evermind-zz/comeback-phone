@@ -1,6 +1,6 @@
 use comeback_phone::audio::AudioControls;
 use comeback_phone::audio_devices;
-use comeback_phone::config::AppConfig;
+use comeback_phone::config::{AppConfig, AudioTransport};
 use comeback_phone::control::{ControlCmd, ControlEvent};
 use comeback_phone::network;
 use comeback_phone::state::AppState;
@@ -35,6 +35,10 @@ struct Cli {
     /// List available audio input/output devices and exit
     #[arg(long)]
     list_devices: bool,
+
+    /// Audio transport for the media stream (udp or tcp)
+    #[arg(long, value_enum)]
+    audio_transport: Option<AudioTransport>,
 
     /// Input (microphone) device name or substring
     #[arg(long)]
@@ -136,6 +140,9 @@ fn main() {
     }
     if cli.ctrl_aead {
         config.ctrl_tcp_aead = true;
+    }
+    if let Some(t) = cli.audio_transport {
+        config.audio_transport = t;
     }
     if let Some(m) = cli.mic {
         config.mic_device = Some(m);
