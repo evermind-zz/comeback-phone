@@ -9,7 +9,7 @@ on:
       baresip_repo:
         description: 'Baresip fork repository URL (placeholder - replace)'
         required: false
-        default: 'https://github.com/OWNER/baresip.git'
+        default: 'https://github.com/evermind-zz/baresip'
       baresip_ref:
         description: 'Branch/tag to build'
         required: false
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  BARESIP_REPO_URL: ${{ inputs.baresip_repo || 'https://github.com/OWNER/baresip.git' }}
+  BARESIP_REPO_URL: ${{ inputs.baresip_repo || 'https://github.com/evermind-zz/baresip' }}
   BARESIP_REPO_REF: ${{ inputs.baresip_ref || 'main' }}
 
 jobs:
