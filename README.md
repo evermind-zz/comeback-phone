@@ -1,21 +1,15 @@
-# Production-Ready Baresip VoIP System with Native Cross-Platform Rust Dialer
+# ComeBack-Phone
 
-This project consists of two components:
+A native cross-platform VoIP dialer: a Rust desktop/headless client (`comeback-phone/`) that drives a Baresip fork over an encrypted TCP control channel and exchanges G.711 A-law voice over an encrypted UDP channel. Baresip remains the SIP user agent; the dialer handles remote control, audio transport, recording, and DSP (noise suppression, echo cancellation, AGC, silence gate).
 
-1. **baresip extensions** (C) for an existing Baresip installation:
-   - `ctrl_tcp_auth` — password-protected TCP control authentication.
-   - `netaudio modul` — authenticated/encrypted UDP audio transport (ChaCha20-Poly1305).
-
-See separate repo [https://github.com/evermind-zz/baresip]
-
-2. **Desktop client** `comeback-phone/` — native Rust (eframe/egui + wgpu) dialer.
+The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.com/evermind-zz/baresip)): a password-gated `ctrl_tcp` module and a `netaudio` module that replaces the local sound card with the encrypted UDP transport (ChaCha20-Poly1305).
 
 ## Communication, Ports & Encryption
 
 | Channel | Protocol & Port | Encryption | Notes |
 |---|---|---|---|
-| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | Password-authenticated (`auth` must be first). VPN still recommended. See "Unified AEAD framing" below. |
-| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the password, never sent over the wire. Header is AAD; 64-bit sequence number prevents replay. |
+| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | X25519 handshake, then password `auth` inside the encrypted channel. VPN still recommended. See "Unified AEAD framing" below. |
+| **ComeBack-Phone ↔ Baresip audio** | UDP `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the X25519 bootstrap secret, never sent over the wire. Header is AAD; 64-bit sequence number prevents replay. |
 | **Baresip ↔ SIP PBX/Provider** | SIP (UDP/TCP `5060`) + RTP | Depends on PBX (unencrypted UDP/RTP by default on LAN) | Handled directly by Baresip; `netaudio_port` must stay outside Baresip's RTP port range. |
 
 ### Control message example

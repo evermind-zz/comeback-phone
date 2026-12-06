@@ -30,26 +30,30 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 
 - Transport: TCP, netstring-framed JSON.
 - Netstring format: `<length>:<json>,`
-- First message after connect MUST be `auth`.
+- First message after connect MUST be `kx_hello` (AEAD mode) or `auth`
+  (legacy plaintext mode).
 - Auth message: `{"command":"auth","params":"<password>","token":"<id>"}`
 - Response: `{"response":true,"ok":bool,"data":"...","token":"..."}`
 - No commands/events before auth.
 - Invalid creds → connection closed.
-- Config: `ctrl_tcp_listen` (default 0.0.0.0:4444), `ctrl_tcp_pass`.
+- Config: `ctrl_tcp_listen` (default 0.0.0.0:4444), `ctrl_tcp_pass`,
+  `ctrl_tcp_aead`.
 - Commands: dial, answer, hangup, hold, resume, get_status, get_audio_session, auth.
 - Events: call incoming/outgoing/connected/ended/on_hold, audio_session.
 
 ## 4. Audio Session Negotiation
 
-After TCP auth, client sends `get_audio_session`. Server responds with:
+After TCP auth, client sends `get_audio_session`. The server generates a
+fresh 16-byte `session_id` and derives the audio keys locally from the
+X25519 shared secret (HKDF-SHA256, labels `audio_c2s`/`audio_s2c`); keys are
+never transmitted. The response carries only the session id and UDP port:
 ```
 {"response":true,"ok":true,
  "session_id":"<32 hex chars>",
- "session_key_tx":"<64 hex chars>",   // client's TX key
- "session_key_rx":"<64 hex chars>",   // client's RX key
  "udp_port":<port>}
 ```
-Server stores tx/rx keys; client uses tx_key for outgoing, rx_key for incoming.
+(Legacy plaintext mode instead returns `session_key_tx`/`session_key_rx` as
+hex; both ends must use the same mode.)
 
 ## 5. UDP Audio Packet Format
 
