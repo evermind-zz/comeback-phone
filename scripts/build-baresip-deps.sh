@@ -5,15 +5,58 @@
 
 set -euo pipefail
 
+JOBS="$(nproc)"
+ROOT="$PWD"
+SRC="$ROOT/deps-src"
+mkdir -p "$SRC"
+
+fetch() {
+  local file="$1"; shift
+  local dest="$SRC/$file" tmp="$SRC/$file.part" attempt url
+  # Reuse only a complete gzip archive; a previous partial or an HTML error
+  # page saved with HTTP 200 must not be trusted.
+  if [ -f "$dest" ] && gzip -t "$dest" >/dev/null 2>&1; then
+    return
+  fi
+  rm -f "$dest" "$tmp"
+  for attempt in 1 2 3 4 5; do
+    for url in "$@"; do
+      if curl -fsSL --max-time 300 "$url" -o "$tmp" \
+         && gzip -t "$tmp" >/dev/null 2>&1; then
+        mv "$tmp" "$dest"
+        return
+      fi
+      echo "download of $url failed (attempt $attempt), retrying" >&2
+      rm -f "$tmp"
+    done
+    sleep $((attempt * 5))
+  done
+  echo "could not download $file" >&2
+  exit 1
+}
+
+# Archives shared by every target. Several mirrors are listed because a single
+# host (zlib.net in particular) can be unreachable from CI runners.
+fetch zlib-1.3.1.tar.gz \
+  https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz \
+  https://zlib.net/fossils/zlib-1.3.1.tar.gz
+fetch libsodium-1.0.20.tar.gz \
+  https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz \
+  https://github.com/jedisct1/libsodium/releases/download/1.0.20-RELEASE/libsodium-1.0.20.tar.gz
+fetch mbedtls-3.6.3.tar.gz \
+  https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.3.tar.gz
+
+# FETCH_ONLY prepares deps-src for the CI cache without needing a target.
+if [ "${FETCH_ONLY:-0}" = 1 ]; then
+  exit 0
+fi
+
 : "${TARGET:?TARGET is required}"
 : "${CC_TARGET:?CC_TARGET is required}"
 : "${VARIANT:?VARIANT is required}"
 
-JOBS="$(nproc)"
-ROOT="$PWD"
 PREFIX="$ROOT/deps/$TARGET-$VARIANT"
-SRC="$ROOT/deps-src"
-mkdir -p "$PREFIX" "$SRC"
+mkdir -p "$PREFIX"
 
 export CC="$CC_TARGET"
 CXX_TARGET="${CC_TARGET%gcc}g++"
@@ -29,31 +72,7 @@ if [ "$VARIANT" = static ]; then
   STATIC_ARGS=(--disable-shared --enable-static)
 fi
 
-fetch() {
-  local url="$1" file="$2"
-  local dest="$SRC/$file" tmp="$SRC/$file.part" attempt
-  # Reuse only a complete gzip archive; a previous partial or an HTML error
-  # page saved with HTTP 200 must not be trusted.
-  if [ -f "$dest" ] && gzip -t "$dest" >/dev/null 2>&1; then
-    return
-  fi
-  rm -f "$dest" "$tmp"
-  for attempt in 1 2 3 4 5; do
-    if curl -fsSL --max-time 300 "$url" -o "$tmp" \
-       && gzip -t "$tmp" >/dev/null 2>&1; then
-      mv "$tmp" "$dest"
-      return
-    fi
-    echo "download of $url failed (attempt $attempt), retrying" >&2
-    rm -f "$tmp"
-    sleep $((attempt * 5))
-  done
-  echo "could not download $url" >&2
-  exit 1
-}
-
 # --- zlib --------------------------------------------------------------------
-fetch https://zlib.net/fossils/zlib-1.3.1.tar.gz zlib-1.3.1.tar.gz
 rm -rf "$SRC/zlib-1.3.1"
 tar -xzf "$SRC/zlib-1.3.1.tar.gz" -C "$SRC"
 (
@@ -64,7 +83,6 @@ tar -xzf "$SRC/zlib-1.3.1.tar.gz" -C "$SRC"
 )
 
 # --- libsodium ---------------------------------------------------------------
-fetch https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz libsodium-1.0.20.tar.gz
 rm -rf "$SRC/libsodium-1.0.20"
 tar -xzf "$SRC/libsodium-1.0.20.tar.gz" -C "$SRC"
 (
@@ -77,7 +95,6 @@ tar -xzf "$SRC/libsodium-1.0.20.tar.gz" -C "$SRC"
 )
 
 # --- mbedTLS (replaces OpenSSL: far easier to cross-compile) -----------------
-fetch https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.3.tar.gz mbedtls-3.6.3.tar.gz
 rm -rf "$SRC/mbedtls-3.6.3"
 tar -xzf "$SRC/mbedtls-3.6.3.tar.gz" -C "$SRC"
 (
@@ -107,7 +124,8 @@ tar -xzf "$SRC/mbedtls-3.6.3.tar.gz" -C "$SRC"
 RE_REPO_URL="${RE_REPO_URL:-https://github.com/baresip/re}"
 RE_REPO_REF="${RE_REPO_REF:-1b904f70}"
 rm -rf "$SRC/re-git"
-git clone -q "$RE_REPO_URL" "$SRC/re-git"
+# Blobless clone: the checkout below fetches only what the pinned commit needs.
+git clone -q --filter=blob:none --no-checkout "$RE_REPO_URL" "$SRC/re-git"
 git -C "$SRC/re-git" checkout -q "$RE_REPO_REF"
 # re's USE_MBEDTLS path never links the mbedTLS libraries (it appends them to
 # RE_LIBS before that list is reset), so libre.so ends up with unresolved
