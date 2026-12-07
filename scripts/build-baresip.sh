@@ -43,6 +43,7 @@ else
 fi
 
 cmake -S baresip -B "build-$TARGET-$VARIANT" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$CC_TARGET" \
   -DCMAKE_CXX_COMPILER="$CXX_TARGET" \
   -DCMAKE_INSTALL_PREFIX="$OUT" \

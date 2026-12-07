@@ -107,6 +107,7 @@ tar -xzf "$SRC/mbedtls-3.6.3.tar.gz" -C "$SRC"
     MBED_SHARED=ON; MBED_STATIC=OFF
   fi
   cmake -S . -B build-cross -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER="$CC" \
     -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
@@ -134,6 +135,7 @@ git -C "$SRC/re-git" apply "$ROOT/scripts/patches/re-mbedtls.patch"
 (
   cd "$SRC/re-git"
   cmake -S . -B build-cross -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER="$CC" \
     -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
