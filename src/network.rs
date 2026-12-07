@@ -293,8 +293,12 @@ pub async fn run(
                         tracing::debug!("audio: sent {} mic packets", seq_counter);
                     }
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    let mut payload = [0u8; 160];
-                    payload.copy_from_slice(&frame[..160.min(frame.len())]);
+                    if frame.len() < AUDIO_PAYLOAD {
+                        tracing::debug!("net: mic frame too short ({} bytes), dropping", frame.len());
+                        continue;
+                    }
+                    let mut payload = [0u8; AUDIO_PAYLOAD];
+                    payload.copy_from_slice(&frame[..AUDIO_PAYLOAD]);
                     let pkt = encrypt_packet(&sess.keys, seq_counter, ts, &payload);
                     if sess.transport == AudioTransport::Tcp {
                         if tcp_mic_tx.try_send(pkt).is_err() {
@@ -820,10 +824,23 @@ pub async fn run(
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
-    if !s.len().is_multiple_of(2) { return Err(()); }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
+    fn nibble(c: u8) -> Result<u8, ()> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err(()),
+        }
+    }
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(());
+    }
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Ok(nibble(pair[0])? << 4 | nibble(pair[1])?))
         .collect()
 }
 
@@ -871,4 +888,24 @@ fn map_call_event(msg: &CtrlMessage) -> Option<CallStatus> {
         "CALL_RESUME" => CallStatus::Connected,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_decode_rejects_invalid_input_without_panicking() {
+        assert_eq!(hex_decode("00ffAB").unwrap(), vec![0x00, 0xff, 0xab]);
+        assert!(hex_decode("zz").is_err());
+        assert!(hex_decode("0").is_err());
+        // Multi-byte UTF-8 must not be sliced at a non-char boundary.
+        assert!(hex_decode("€a").is_err());
+    }
+
+    #[test]
+    fn hex_fixed_checks_length() {
+        assert!(hex_fixed::<2>("00ff").is_some());
+        assert!(hex_fixed::<3>("00ff").is_none());
+    }
 }
