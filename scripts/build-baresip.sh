@@ -32,7 +32,14 @@ else
   # Find libsodium/mbedtls/libre at runtime inside the package layout:
   #   bin/baresip                -> $ORIGIN/../lib
   #   lib/baresip/modules/*.so   -> $ORIGIN/../..
+  # Use DT_RPATH (--disable-new-dtags) rather than DT_RUNPATH: RUNPATH is not
+  # transitive, so libre.so's own NEEDED mbedTLS libraries would not be found
+  # in the bundle.
   RPATH_FLAGS="-DCMAKE_INSTALL_RPATH=\$ORIGIN/../lib:\$ORIGIN/../.."
+  LINKER_FLAGS="$LINKER_FLAGS -Wl,--disable-new-dtags"
+  # Cross ld does not always search -L when resolving the transitive NEEDED
+  # libraries of libre.so (libmbedcrypto etc.), so name the directory too.
+  LINKER_FLAGS="$LINKER_FLAGS -Wl,-rpath-link,$PREFIX/lib"
 fi
 
 cmake -S baresip -B "build-$TARGET-$VARIANT" -G Ninja \
@@ -44,6 +51,7 @@ cmake -S baresip -B "build-$TARGET-$VARIANT" -G Ninja \
   -DCMAKE_INCLUDE_PATH="$PREFIX/include" \
   -DCMAKE_EXE_LINKER_FLAGS="$LINKER_FLAGS" \
   -DCMAKE_SHARED_LINKER_FLAGS="$LINKER_FLAGS" \
+  -DCMAKE_MODULE_LINKER_FLAGS="$LINKER_FLAGS" \
   $RPATH_FLAGS \
   "${PKG_FLAGS[@]}" \
   -DSTATIC="$STATIC" \
