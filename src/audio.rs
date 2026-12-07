@@ -10,6 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+/// Which recording sink a sample block belongs to.
+#[derive(Clone, Copy)]
+enum RecTarget {
+    Mic,
+    Spk,
+    Mix,
+}
+
 /// Shared real-time audio controls (volume, mute, levels, optional recorders).
 #[derive(Clone)]
 pub struct AudioControls {
@@ -293,11 +301,33 @@ pub fn start(
     let spk_rec_queue: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
     let spk_rec_queue_mic = Arc::clone(&spk_rec_queue);
 
-    // Resampler state for mic callback (in_rate -> 8kHz mono)
-    let resampler = Arc::new(Mutex::new(CallbackResampler::new(in_rate, 8000)));
-    let resampler_cb = Arc::clone(&resampler);
-    let accum = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let accum_cb = Arc::clone(&accum);
+    // Recording writes are blocking file I/O; keep them out of the audio
+    // callback by handing samples to a writer thread.
+    let (rec_tx, rec_rx) = crossbeam_channel::bounded::<(RecTarget, [i16; 160])>(256);
+    {
+        let rec_controls = controls.clone();
+        std::thread::spawn(move || {
+            while let Ok((target, samples)) = rec_rx.recv() {
+                let rec = match target {
+                    RecTarget::Mic => &rec_controls.mic_recorder,
+                    RecTarget::Spk => &rec_controls.spk_recorder,
+                    RecTarget::Mix => &rec_controls.mix_recorder,
+                };
+                if let Ok(guard) = rec.lock()
+                    && let Some(shared) = guard.as_ref()
+                {
+                    recorder::write_shared(shared, &samples);
+                }
+            }
+        });
+    }
+
+    // Callback-local state: owned by the audio callback, no locks needed.
+    let mut resampler = CallbackResampler::new(in_rate, 8000);
+    let mut accum: Vec<f32> = Vec::with_capacity(320);
+    let mut mono_buf: Vec<f32> = Vec::new();
+    let mut resampled_buf: Vec<f32> = Vec::new();
+    // The denoiser is shared with the speaker thread (AEC render reference).
     let denoiser = Arc::new(Mutex::new(NoiseSuppressor::new()));
     let denoiser_cb = Arc::clone(&denoiser);
 
@@ -309,25 +339,24 @@ pub fn start(
                 let muted = mic_controls.mute.load(Ordering::Relaxed);
                 let gain = if muted { 0.0 } else { mic_controls.mic_volume() };
 
-                // Downmix to mono + apply gain
-                let mut mono = Vec::with_capacity(data.len() / in_channels.max(1));
+                // Downmix to mono + apply gain (reusing the scratch buffer)
+                mono_buf.clear();
                 let mut peak = 0.0f32;
                 for ch in data.chunks(in_channels.max(1)) {
                     let sum: f32 = ch.iter().sum();
                     let s = (sum / in_channels.max(1) as f32 * gain).clamp(-1.0, 1.0);
                     peak = peak.max(s.abs());
-                    mono.push(s);
+                    mono_buf.push(s);
                 }
                 mic_controls.mic_level.store(peak.to_bits(), Ordering::Relaxed);
 
-                // Resample to 8kHz
-                let est = ((mono.len() as f64 * 8000.0 / in_rate.max(1) as f64).ceil() as usize) + 16;
-                let mut resampled = vec![0.0f32; est];
-                let out_len = {
-                    let mut r = resampler_cb.lock().unwrap();
-                    r.process(&mono, &mut resampled)
-                };
-                resampled.truncate(out_len);
+                // Resample to 8kHz into the preallocated scratch buffer
+                let est = ((mono_buf.len() as f64 * 8000.0 / in_rate.max(1) as f64).ceil() as usize) + 16;
+                if resampled_buf.len() < est {
+                    resampled_buf.resize(est, 0.0);
+                }
+                let out_len = resampler.process(&mono_buf, &mut resampled_buf);
+                let resampled = &resampled_buf[..out_len];
 
                 // Noise suppression, echo cancellation and AGC are independent
                 // WebRTC stages; run the pipeline if any of them is enabled.
@@ -335,19 +364,20 @@ pub fn start(
                 let echo = mic_controls.echo_cancel();
                 let agc = mic_controls.agc();
                 let gate = mic_controls.silence_gate();
-                let cleaned = if noise || echo || agc || gate {
+                if noise || echo || agc || gate {
                     let strength = mic_controls.noise_strength();
                     let mut ns = denoiser_cb.lock().unwrap();
-                    ns.process(&resampled, noise, strength, echo, agc, gate)
+                    accum.extend_from_slice(&ns.process(resampled, noise, strength, echo, agc, gate));
                 } else {
-                    resampled
-                };
+                    accum.extend_from_slice(resampled);
+                }
 
-                // Accumulate and emit 160-sample (20ms) PCMA frames
-                let mut acc = accum_cb.lock().unwrap();
-                acc.extend_from_slice(&cleaned);
-                while acc.len() >= 160 {
-                    let frame: Vec<f32> = acc.drain(..160).collect();
+                // Emit 160-sample (20ms) PCMA frames
+                while accum.len() >= 160 {
+                    let mut frame = [0.0f32; 160];
+                    for (dst, src) in frame.iter_mut().zip(accum.drain(..160)) {
+                        *dst = src;
+                    }
                     let mut pcm = [0i16; 160];
                     for (i, s) in frame.iter().enumerate() {
                         let v = (s * 32767.0).clamp(-32768.0, 32767.0);
@@ -359,23 +389,15 @@ pub fn start(
                             *s = rq.pop_front().unwrap_or(0);
                         }
                     }
-                    if let Ok(guard) = mic_controls.mic_recorder.lock()
-                        && let Some(rec) = guard.as_ref() {
-                            recorder::write_shared(rec, &pcm);
-                        }
-                    if let Ok(guard) = mic_controls.spk_recorder.lock()
-                        && let Some(rec) = guard.as_ref() {
-                            recorder::write_shared(rec, &spk_pcm);
-                        }
-                    if let Ok(guard) = mic_controls.mix_recorder.lock()
-                        && let Some(rec) = guard.as_ref() {
-                            let mut mix = [0i16; 160];
-                            for i in 0..160 {
-                                let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
-                                mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                            }
-                            recorder::write_shared(rec, &mix);
-                        }
+                    let mut mix = [0i16; 160];
+                    for i in 0..160 {
+                        let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
+                        mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    }
+                    // Never block the callback: drop on a full queue.
+                    let _ = rec_tx.try_send((RecTarget::Mic, pcm));
+                    let _ = rec_tx.try_send((RecTarget::Spk, spk_pcm));
+                    let _ = rec_tx.try_send((RecTarget::Mix, mix));
                     let mut alaw = [0u8; 160];
                     codec::encode_pcm_to_alaw(&pcm, &mut alaw);
                     let _ = pcma_tx.try_send(alaw.to_vec());
@@ -388,8 +410,7 @@ pub fn start(
     in_stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
 
     // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
-    let out_resampler = Arc::new(Mutex::new(OutputResampler::new(out_rate)));
-    let out_resampler_cb = Arc::clone(&out_resampler);
+    let mut out_resampler = OutputResampler::new(out_rate);
     let spk_controls = controls.clone();
     let out_stream = out_dev
         .build_output_stream(
@@ -398,10 +419,9 @@ pub fn start(
                 let gain = spk_controls.spk_volume();
                 let ch = out_channels.max(1);
                 let mut q = spk_queue_cb.lock().unwrap();
-                let mut r = out_resampler_cb.lock().unwrap();
                 let mut peak = 0.0f32;
                 for frame in data.chunks_mut(ch) {
-                    let s = (r.next_sample(&mut q) * gain).clamp(-1.0, 1.0);
+                    let s = (out_resampler.next_sample(&mut q) * gain).clamp(-1.0, 1.0);
                     peak = peak.max(s.abs());
                     for sample in frame.iter_mut() {
                         *sample = s;
