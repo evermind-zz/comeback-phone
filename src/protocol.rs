@@ -80,12 +80,22 @@ pub fn encode_bytes(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Upper bound for one control netstring. Mirrors NETSTRING_RECV_MAX in the
+/// Baresip fork so a peer cannot make either side buffer without limit.
+pub const MAX_CTRL_FRAME: usize = 1024 * 1024;
+
 /// Decode one netstring into its raw payload bytes.
 pub fn decode_one_bytes(buf: &[u8]) -> Option<(&[u8], usize)> {
     let colon = buf.iter().position(|&b| b == b':')?;
     let len_str = std::str::from_utf8(&buf[..colon]).ok()?;
     let len: usize = len_str.parse().ok()?;
-    let total = colon + 1 + len + 1; // digits, colon, payload, comma
+    if len > MAX_CTRL_FRAME {
+        return None;
+    }
+    let total = colon
+        .checked_add(1)?
+        .checked_add(len)?
+        .checked_add(1)?; // digits, colon, payload, comma
     if buf.len() < total {
         return None;
     }
@@ -174,6 +184,16 @@ mod tests {
         let (dec, consumed) = decode_one(&enc).unwrap();
         assert_eq!(consumed, enc.len());
         assert_eq!(dec.command, "dial");
+    }
+
+    #[test]
+    fn oversized_and_overflowing_lengths_rejected() {
+        // Above MAX_CTRL_FRAME.
+        assert!(decode_one_bytes(b"1048577:x").is_none());
+        // Would overflow the total size computation.
+        assert!(decode_one_bytes(b"18446744073709551615:").is_none());
+        // Does not even fit in usize.
+        assert!(decode_one_bytes(b"999999999999999999999:").is_none());
     }
 
     #[test]

@@ -7,7 +7,10 @@ use crate::crypto::{
     encrypt_packet, kx_server_tag, KxClient, ReplayWindow, StrictSeq, SessionKeys,
     AUDIO_PAYLOAD, KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
 };
-use crate::protocol::{decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes, encode_tcp_audio_frame, from_json, to_json, CtrlMessage};
+use crate::protocol::{
+    decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes,
+    encode_tcp_audio_frame, from_json, to_json, CtrlMessage, MAX_CTRL_FRAME,
+};
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
 use std::net::SocketAddr;
@@ -156,6 +159,10 @@ async fn recv_ctrl<R: AsyncReadExt + Unpin>(
             return None;
         }
         acc.extend_from_slice(&tmp[..n]);
+        if acc.len() > MAX_CTRL_FRAME + 32 {
+            tracing::debug!("net: control frame exceeds maximum size");
+            return None;
+        }
     }
 }
 
@@ -561,6 +568,11 @@ pub async fn run(
                                     }
                                     Ok(n) => {
                                         read_buf.extend_from_slice(&tmp[..n]);
+                                        if read_buf.len() > MAX_CTRL_FRAME + 32 {
+                                            tracing::debug!("net: control frame exceeds maximum size");
+                                            let _ = event_tx_tcp.send(ControlEvent::Log("tcp frame too large".into()));
+                                            break;
+                                        }
                                         while let Some((payload, consumed)) = decode_one_bytes(&read_buf) {
                                             let payload = payload.to_vec();
                                             read_buf.drain(..consumed);
