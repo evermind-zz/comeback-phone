@@ -82,7 +82,6 @@ tar -xzf "$SRC/re-4.13.0.tar.gz" -C "$SRC"
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
     -DUSE_OPENSSL=OFF -DUSE_MBEDTLS=ON \
-    -DMINIMAL=ON \
     -DLIBRE_BUILD_SHARED=$([ "$VARIANT" = static ] && echo OFF || echo ON) \
     -DLIBRE_BUILD_STATIC=$([ "$VARIANT" = static ] && echo ON || echo OFF)
   cmake --build build-cross -j"$JOBS"

@@ -1,17 +1,29 @@
 name: baresip-cross-build
 
 # Build the baresip fork (ctrl_tcp + netaudio) for all target architectures,
-# in dynamic and static variants. Point `baresip_repo` at your fork once it is
-# published; the default is a placeholder.
+# in dynamic and static variants. Runs manually and is called by release.yml
+# on a version tag, so the tarballs become release downloads.
 on:
   workflow_dispatch:
     inputs:
       baresip_repo:
-        description: 'Baresip fork repository URL (placeholder - replace)'
+        description: 'Baresip fork repository URL'
         required: false
         default: 'https://github.com/evermind-zz/baresip'
       baresip_ref:
         description: 'Branch/tag to build'
+        required: false
+        default: 'main'
+  workflow_call:
+    inputs:
+      baresip_repo:
+        description: 'Baresip fork repository URL'
+        type: string
+        required: false
+        default: 'https://github.com/evermind-zz/baresip'
+      baresip_ref:
+        description: 'Branch/tag to build'
+        type: string
         required: false
         default: 'main'
 

@@ -155,7 +155,7 @@ The WAV files themselves are correct — `ffprobe` reports `8000 Hz, 1 channels,
 
 The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm/nfpm.yaml`.
 
-`.github/workflows/baresip-build.yml` cross-builds the Baresip fork. Set the `baresip_repo` input to your fork URL (the checked-in default is a placeholder) and `baresip_ref` to the branch/tag. It builds six architectures × two variants:
+`.github/workflows/baresip-build.yml` cross-builds the Baresip fork. It runs on demand and is called by the release workflow, so the tarballs are attached to the same GitHub release as the dialer packages. Set the `baresip_repo` input to your fork URL and `baresip_ref` to the branch/tag. It builds six architectures × two variants:
 
 | Target | Toolchain prefix | Notes |
 |---|---|---|
