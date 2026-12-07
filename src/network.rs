@@ -342,7 +342,7 @@ pub async fn run(
     // keeping seq state per session so the server replay window stays valid.
     {
         let spk_pcma_tx_tcp = spk_pcma_tx.clone();
-        let session_rx_tcp = session_rx.clone();
+        let mut session_rx_tcp = session_rx.clone();
         let event_tx_tcp_audio = event_tx.clone();
         tokio::spawn(async move {
             let mut tcp_mic_rx = tcp_mic_rx;
@@ -352,7 +352,9 @@ pub async fn run(
                 let sess = session_rx_tcp.borrow().clone().filter(|s: &SessionInfo| s.transport == AudioTransport::Tcp);
                 let Some(sess) = sess else {
                     seq_state = None;
-                    sleep(Duration::from_millis(100)).await;
+                    if session_rx_tcp.changed().await.is_err() {
+                        return;
+                    }
                     continue;
                 };
                 if seq_state.as_ref().map(|(sid, _)| *sid != sess.session_id).unwrap_or(true) {
@@ -374,15 +376,12 @@ pub async fn run(
                 // I/O loop for this connection. Drops out on error/EOF or when
                 // the session no longer wants TCP, then reconnects if needed.
                 loop {
-                    let still_wanted = session_rx_tcp.borrow().as_ref()
-                        .map(|s: &SessionInfo| s.transport == AudioTransport::Tcp && s.session_id == sess.session_id)
-                        .unwrap_or(false);
-                    if !still_wanted {
-                        tracing::debug!("net: tcp audio: session changed, closing connection");
-                        break;
-                    }
                     tokio::select! {
                         biased;
+                        _ = session_rx_tcp.changed() => {
+                            tracing::debug!("net: tcp audio: session changed, closing connection");
+                            break;
+                        }
                         r = tcp_audio_read_frame(&mut rd, &mut read_buf) => {
                             match r {
                                 Ok(Some(frame)) => {
