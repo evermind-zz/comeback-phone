@@ -57,11 +57,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git curl ca-certificates \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-            gcc-i686-linux-gnu libc6-dev-i386-cross \
-            gcc-mips-linux-gnu libc6-dev-mips-cross \
-            gcc-mipsel-linux-gnu libc6-dev-mipsel-cross
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            gcc-i686-linux-gnu g++-i686-linux-gnu libc6-dev-i386-cross \
+            gcc-mips-linux-gnu g++-mips-linux-gnu libc6-dev-mips-cross \
+            gcc-mipsel-linux-gnu g++-mipsel-linux-gnu libc6-dev-mipsel-cross
 
       - name: Clone the baresip fork
         run: |
@@ -87,12 +87,12 @@ jobs:
         if: matrix.arch == 'x86_64' && matrix.variant == 'dynamic'
         run: |
           set -e
-          export LD_LIBRARY_PATH="$PWD/out/x86_64-dynamic/lib:$LD_LIBRARY_PATH"
+          export LD_LIBRARY_PATH="$PWD/out/x86_64-linux-gnu-dynamic/lib:$LD_LIBRARY_PATH"
           mkdir -p /tmp/baresip-smoke
           cp baresip-config/config baresip-config/accounts /tmp/baresip-smoke/
-          sed -i 's|module_path .*|module_path  '"$PWD"'/out/x86_64-dynamic/lib/baresip/modules|' /tmp/baresip-smoke/config
+          sed -i 's|module_path .*|module_path  '"$PWD"'/out/x86_64-linux-gnu-dynamic/lib/baresip/modules|' /tmp/baresip-smoke/config
           sed -i 's|ctrl_tcp_pass .*|ctrl_tcp_pass smoke-test-password|' /tmp/baresip-smoke/config
-          ./out/x86_64-dynamic/bin/baresip -f /tmp/baresip-smoke > /tmp/baresip-smoke/log 2>&1 &
+          ./out/x86_64-linux-gnu-dynamic/bin/baresip -f /tmp/baresip-smoke > /tmp/baresip-smoke/log 2>&1 &
           BPID=$!
           for i in $(seq 1 30); do
             if grep -q "baresip is ready" /tmp/baresip-smoke/log; then break; fi
@@ -109,7 +109,7 @@ jobs:
           set -e
           NAME="baresip-${{ matrix.arch }}-${{ matrix.variant }}"
           mkdir -p dist
-          tar -czf "dist/${NAME}.tar.gz" -C out "${{ matrix.arch }}-${{ matrix.variant }}"
+          tar -czf "dist/${NAME}.tar.gz" -C out "${{ matrix.target }}-${{ matrix.variant }}"
           cp baresip-commit.txt "dist/${NAME}-commit.txt"
 
       - uses: actions/upload-artifact@v4

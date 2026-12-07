@@ -16,6 +16,8 @@ SRC="$ROOT/deps-src"
 mkdir -p "$PREFIX" "$SRC"
 
 export CC="$CC_TARGET"
+CXX_TARGET="${CC_TARGET%gcc}g++"
+export CXX="$CXX_TARGET"
 export AR="${TARGET}-ar"
 export RANLIB="${TARGET}-ranlib"
 export CFLAGS="-O2 -fPIC"
@@ -62,25 +64,45 @@ rm -rf "$SRC/mbedtls-3.6.3"
 tar -xzf "$SRC/mbedtls-3.6.3.tar.gz" -C "$SRC"
 (
   cd "$SRC/mbedtls-3.6.3"
+  # mbedTLS has its own shared/static switches (BUILD_SHARED_LIBS is ignored)
+  # and treats warnings as errors by default, which breaks on newer GCC.
+  if [ "$VARIANT" = static ]; then
+    MBED_SHARED=OFF; MBED_STATIC=ON
+  else
+    MBED_SHARED=ON; MBED_STATIC=OFF
+  fi
   cmake -S . -B build-cross -G Ninja \
     -DCMAKE_C_COMPILER="$CC" \
+    -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF \
-    -DBUILD_SHARED_LIBS=$([ "$VARIANT" = static ] && echo OFF || echo ON)
+    -DMBEDTLS_FATAL_WARNINGS=OFF \
+    -DUSE_SHARED_MBEDTLS_LIBRARY="$MBED_SHARED" \
+    -DUSE_STATIC_MBEDTLS_LIBRARY="$MBED_STATIC"
   cmake --build build-cross -j"$JOBS"
   cmake --install build-cross
 )
 
 # --- re (libre) --------------------------------------------------------------
-fetch https://github.com/baresip/re/archive/refs/tags/v4.13.0.tar.gz re-4.13.0.tar.gz
-rm -rf "$SRC/re-4.13.0"
-tar -xzf "$SRC/re-4.13.0.tar.gz" -C "$SRC"
+# Build from git: baresip main uses libre APIs newer than the v4.13.0 tarball.
+# Pin a commit by default so releases are reproducible; override RE_REPO_REF.
+RE_REPO_URL="${RE_REPO_URL:-https://github.com/baresip/re}"
+RE_REPO_REF="${RE_REPO_REF:-1b904f70}"
+rm -rf "$SRC/re-git"
+git clone -q "$RE_REPO_URL" "$SRC/re-git"
+git -C "$SRC/re-git" checkout -q "$RE_REPO_REF"
+# re's USE_MBEDTLS path never links the mbedTLS libraries (it appends them to
+# RE_LIBS before that list is reset), so libre.so ends up with unresolved
+# mbedtls_* symbols. Apply the minimal fix for the pinned commit.
+git -C "$SRC/re-git" apply "$ROOT/scripts/patches/re-mbedtls.patch"
 (
-  cd "$SRC/re-4.13.0"
+  cd "$SRC/re-git"
   cmake -S . -B build-cross -G Ninja \
     -DCMAKE_C_COMPILER="$CC" \
+    -DCMAKE_CXX_COMPILER="$CXX" \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
+    -DCMAKE_LIBRARY_PATH="$PREFIX/lib" \
     -DUSE_OPENSSL=OFF -DUSE_MBEDTLS=ON \
     -DLIBRE_BUILD_SHARED=$([ "$VARIANT" = static ] && echo OFF || echo ON) \
     -DLIBRE_BUILD_STATIC=$([ "$VARIANT" = static ] && echo ON || echo OFF)

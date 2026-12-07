@@ -1,0 +1,69 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2cd93572..c551743c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -630,7 +630,7 @@ target_compile_definitions(re-objs PRIVATE ${RE_DEFINITIONS})
+ 
+ target_include_directories(re-objs PRIVATE include)
+ target_include_directories(re-objs PRIVATE
+-  ${OPENSSL_INCLUDE_DIR} ${ZLIB_INCLUDE_DIRS})
++  ${OPENSSL_INCLUDE_DIR} ${MBEDTLS_INCLUDE_DIRS} ${ZLIB_INCLUDE_DIRS})
+ 
+ 
+ ##############################################################################
+diff --git a/cmake/FindMBEDTLS.cmake b/cmake/FindMBEDTLS.cmake
+index a2d4cfc6..feee95af 100644
+--- a/cmake/FindMBEDTLS.cmake
++++ b/cmake/FindMBEDTLS.cmake
+@@ -8,7 +8,21 @@ find_path(MBEDTLS_INCLUDE_DIR
+ )
+ 
+ find_library(MBEDTLS_LIBRARY
+-  NAMES mbedtls mbedx509 mbedcrypto
++  NAMES mbedtls
++  HINTS
++    "${MBEDTLS_LIBRARY_DIRS}"
++    "${MBEDTLS_HINTS}/lib"
++  PATHS /usr/local/lib /usr/lib
++)
++find_library(MBEDX509_LIBRARY
++  NAMES mbedx509
++  HINTS
++    "${MBEDTLS_LIBRARY_DIRS}"
++    "${MBEDTLS_HINTS}/lib"
++  PATHS /usr/local/lib /usr/lib
++)
++find_library(MBEDCRYPTO_LIBRARY
++  NAMES mbedcrypto
+   HINTS
+     "${MBEDTLS_LIBRARY_DIRS}"
+     "${MBEDTLS_HINTS}/lib"
+@@ -17,11 +31,11 @@ find_library(MBEDTLS_LIBRARY
+ 
+ include(FindPackageHandleStandardArgs)
+ find_package_handle_standard_args(MBEDTLS DEFAULT_MSG
+-    MBEDTLS_INCLUDE_DIR MBEDTLS_LIBRARY)
++    MBEDTLS_INCLUDE_DIR MBEDTLS_LIBRARY MBEDX509_LIBRARY MBEDCRYPTO_LIBRARY)
+ 
+ if(MBEDTLS_FOUND)
+   set( MBEDTLS_INCLUDE_DIRS ${MBEDTLS_INCLUDE_DIR} )
+-  set( MBEDTLS_LIBRARIES ${MBEDTLS_LIBRARY} )
++  set( MBEDTLS_LIBRARIES ${MBEDTLS_LIBRARY} ${MBEDX509_LIBRARY} ${MBEDCRYPTO_LIBRARY} )
+ else()
+   set( MBEDTLS_INCLUDE_DIRS )
+   set( MBEDTLS_LIBRARIES )
+diff --git a/cmake/re-config.cmake b/cmake/re-config.cmake
+index 8dea2f6c..32c9e44e 100644
+--- a/cmake/re-config.cmake
++++ b/cmake/re-config.cmake
+@@ -255,6 +255,10 @@ endif()
+ 
+ set(RE_LIBS Threads::Threads ${RESOLV_LIBRARY})
+ 
++if(USE_MBEDTLS)
++  list(APPEND RE_LIBS ${MBEDTLS_LIBRARIES})
++endif()
++
+ if(BACKTRACE_FOUND)
+   list(APPEND RE_LIBS ${Backtrace_LIBRARIES})
+ endif()

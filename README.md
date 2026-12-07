@@ -168,6 +168,8 @@ The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/
 
 Each variant is built `dynamic` (shared libs + module `.so` files) and `static` (single static binary). The build chain compiles zlib, libsodium, mbedTLS (instead of OpenSSL) and libre from source into a per-target sysroot, then builds baresip with only `ctrl_tcp`, `netaudio`, `g711`, `stdio`, `menu`, `account`, `stun`, `ice` and `uuid`.
 
+Dynamic tarballs bundle libre, libsodium and mbedTLS next to the binary and use an `$ORIGIN`-relative rpath, so they run after being unpacked anywhere; static tarballs contain one self-contained executable. The dependency build pins a libre commit and applies `scripts/patches/re-mbedtls.patch`, because libre's mbedTLS support does not link its own libraries.
+
 ## Testing status
 
 - Rust client: compiles and unit tests pass on Linux (audio backend verified via ALSA).
