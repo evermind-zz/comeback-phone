@@ -31,3 +31,31 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  packaging:
+    name: validate packaging config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nfpm
+        run: |
+          set -e
+          NFPM_VERSION=2.44.1
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xzvf - nfpm
+          sudo install -m0755 nfpm /usr/local/bin/nfpm
+
+      - name: Build .deb and .rpm against a dummy binary
+        run: |
+          set -e
+          printf '#!/bin/sh\nexit 0\n' > /tmp/comeback-phone
+          chmod 0755 /tmp/comeback-phone
+          mkdir -p /tmp/pkgs
+          cd packaging/nfpm
+          NFPM_ARCH=amd64 NFPM_VERSION=0.0.0 NFPM_BIN=/tmp/comeback-phone \
+            nfpm package --config nfpm.yaml --packager deb --target /tmp/pkgs/test.deb
+          NFPM_ARCH=amd64 NFPM_VERSION=0.0.0 NFPM_BIN=/tmp/comeback-phone \
+            nfpm package --config nfpm.yaml --packager rpm --target /tmp/pkgs/test.rpm
+          test -s /tmp/pkgs/test.deb
+          test -s /tmp/pkgs/test.rpm
