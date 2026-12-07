@@ -40,14 +40,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Fully explicit: mixing an axis with `include` entries relies on
+        # GitHub's include-merge rules and does not reliably produce the full
+        # cross product.
         include:
-          - { target: x86_64-linux-gnu,   cc: gcc,                          arch: x86_64 }
-          - { target: i686-linux-gnu,     cc: i686-linux-gnu-gcc,           arch: i686 }
-          - { target: aarch64-linux-gnu,  cc: aarch64-linux-gnu-gcc,        arch: aarch64 }
-          - { target: arm-linux-gnueabihf,cc: arm-linux-gnueabihf-gcc,      arch: armv7hf }
-          - { target: mips-linux-gnu,     cc: mips-linux-gnu-gcc,           arch: mips_be }
-          - { target: mipsel-linux-gnu,   cc: mipsel-linux-gnu-gcc,         arch: mipsel_le }
-        variant: [dynamic, static]
+          - { target: x86_64-linux-gnu,    cc: gcc,                       arch: x86_64,    variant: dynamic }
+          - { target: x86_64-linux-gnu,    cc: gcc,                       arch: x86_64,    variant: static }
+          - { target: i686-linux-gnu,      cc: i686-linux-gnu-gcc,        arch: i686,      variant: dynamic }
+          - { target: i686-linux-gnu,      cc: i686-linux-gnu-gcc,        arch: i686,      variant: static }
+          - { target: aarch64-linux-gnu,   cc: aarch64-linux-gnu-gcc,     arch: aarch64,   variant: dynamic }
+          - { target: aarch64-linux-gnu,   cc: aarch64-linux-gnu-gcc,     arch: aarch64,   variant: static }
+          - { target: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,   arch: armv7hf,   variant: dynamic }
+          - { target: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,   arch: armv7hf,   variant: static }
+          - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: dynamic }
+          - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: static }
+          - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: dynamic }
+          - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: static }
 
     steps:
       - uses: actions/checkout@v4
