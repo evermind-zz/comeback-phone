@@ -225,7 +225,7 @@ pub async fn run(
     // Spawn persistent UDP receive task
     let spk_pcma_tx_udp = spk_pcma_tx.clone();
     let udp_udp = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: udp task: convert failed: {}", e); return; } };
-    let session_rx_udp = session_rx.clone();
+    let mut session_rx_udp = session_rx.clone();
     tokio::spawn(async move {
         let mut udp_buf = [0u8; READ_BUF];
         let mut replay = ReplayWindow::new();
@@ -243,12 +243,16 @@ pub async fn run(
                             }
                         }
                 }
-                _ = sleep(Duration::from_millis(100)) => {
-                    // Check current value without waiting for change
-                    if let Some(sess) = session_rx_udp.borrow().as_ref() {
-                        session_opt = Some(sess.clone());
-                        tracing::debug!("net: udp session installed");
+                res = session_rx_udp.changed() => {
+                    if res.is_err() {
+                        return;
                     }
+                    // A new session has fresh keys and its sequence numbers
+                    // restart at 1, so the old replay window must not carry
+                    // over or it would reject the new stream.
+                    replay.reset();
+                    session_opt = session_rx_udp.borrow_and_update().clone();
+                    tracing::debug!("net: udp session updated");
                 }
             }
         }
