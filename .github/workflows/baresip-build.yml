@@ -94,7 +94,6 @@ jobs:
       - name: Clone the baresip fork
         run: |
           git clone --depth 1 --branch "$BARESIP_REPO_REF" "$BARESIP_REPO_URL" baresip
-          git -C baresip rev-parse HEAD > baresip-commit.txt
 
       # Populated once by the deps-src job; restore only, no save.
       - name: Restore dependency sources
@@ -142,10 +141,60 @@ jobs:
       - name: Package artifact
         run: |
           set -e
-          NAME="baresip-${{ matrix.arch }}-${{ matrix.variant }}"
+          SHA="$(git -C baresip rev-parse --short=8 HEAD)"
+          NAME="baresip-${SHA}-${{ matrix.arch }}-${{ matrix.variant }}"
+          STAGE="$PWD/out/_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          mv "out/${{ matrix.target }}-${{ matrix.variant }}" "$STAGE/$NAME"
+
+          cat > "$STAGE/$NAME/baresip.sh" <<'WRAPPER'
+          #!/bin/sh
+          # Run the bundled baresip from any directory.
+          DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+          if [ -d "$DIR/lib" ]; then
+            LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH
+          fi
+
+          RUNDIR=
+          cleanup() { [ -n "$RUNDIR" ] && rm -rf "$RUNDIR"; return 0; }
+          trap cleanup EXIT
+
+          # No arguments: use the bundled config. baresip resolves module_path
+          # against the current directory, so it must be an absolute path.
+          if [ "$#" -eq 0 ] && [ -f "$DIR/config/config" ]; then
+            if [ -w "$DIR/config/config" ]; then
+              sed -i "s|^module_path .*|module_path $DIR/lib/baresip/modules|" \
+                "$DIR/config/config"
+              set -- -f "$DIR/config"
+            else
+              RUNDIR=$(mktemp -d "${TMPDIR:-/tmp}/baresip.XXXXXX")
+              cp -a "$DIR/config/." "$RUNDIR/"
+              sed -i "s|^module_path .*|module_path $DIR/lib/baresip/modules|" \
+                "$RUNDIR/config"
+              set -- -f "$RUNDIR"
+            fi
+          fi
+
+          if [ -n "$RUNDIR" ]; then
+            "$DIR/bin/baresip" "$@"
+            exit $?
+          fi
+          exec "$DIR/bin/baresip" "$@"
+          WRAPPER
+          chmod +x "$STAGE/$NAME/baresip.sh"
+
+          mkdir -p "$STAGE/$NAME/config"
+          cp baresip-config/config baresip-config/accounts baresip-config/contacts \
+            "$STAGE/$NAME/config/"
+          cp baresip/.github/README.md "$STAGE/$NAME/README-baresip-fork.md"
+          cp README.md "$STAGE/$NAME/README-comeback-phone.md"
+
           mkdir -p dist
-          tar -czf "dist/${NAME}.tar.gz" -C out "${{ matrix.target }}-${{ matrix.variant }}"
-          cp baresip-commit.txt "dist/${NAME}-commit.txt"
+          tar -czf "dist/${NAME}.tar.gz" -C "$STAGE" "$NAME"
+          rm -rf "$STAGE"
 
       - uses: actions/upload-artifact@v4
         with:

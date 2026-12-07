@@ -41,37 +41,54 @@ jobs:
         if: matrix.name == 'linux-x86_64'
         run: cargo test --locked
 
+      - name: Set version
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "$VERSION" in
+            [0-9]*) ;;
+            *) VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) ;;
+          esac
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           set -e
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
-          cp README.md dist/
-          tar -czf "dist/comeback-phone-${{ matrix.name }}.tar.gz" -C dist "${{ matrix.bin }}" README.md
-          rm -f "dist/${{ matrix.bin }}" dist/README.md
+          NAME="comeback-phone-${VERSION}-${{ matrix.name }}"
+          STAGE="dist/$NAME"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          cp README.md "$STAGE/"
+          tar -czf "dist/${NAME}.tar.gz" -C dist "$NAME"
+          rm -rf "$STAGE"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -e
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
-          cp README.md dist/
-          (cd dist && 7z a "comeback-phone-${{ matrix.name }}.zip" "${{ matrix.bin }}" README.md)
-          rm -f "dist/${{ matrix.bin }}" dist/README.md
+          NAME="comeback-phone-${VERSION}-${{ matrix.name }}"
+          STAGE="dist/$NAME"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
+          cp README.md "$STAGE/"
+          (cd dist && 7z a "${NAME}.zip" "$NAME")
+          rm -rf "$STAGE"
 
       - name: Package (macOS app bundle)
         if: runner.os == 'macOS'
         run: |
           set -e
+          NAME="comeback-phone-${VERSION}-${{ matrix.name }}"
           mkdir -p dist "ComeBack Phone.app/Contents/MacOS"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "ComeBack Phone.app/Contents/MacOS/"
           cp packaging/macos/Info.plist "ComeBack Phone.app/Contents/Info.plist"
           chmod +x "ComeBack Phone.app/Contents/MacOS/${{ matrix.bin }}"
-          tar -czf "dist/comeback-phone-${{ matrix.name }}.app.tar.gz" "ComeBack Phone.app"
-          hdiutil create -volname "ComeBack Phone" -srcfolder "ComeBack Phone.app" -ov -format UDZO "dist/comeback-phone-${{ matrix.name }}.dmg"
+          tar -czf "dist/${NAME}.app.tar.gz" "ComeBack Phone.app"
+          hdiutil create -volname "ComeBack Phone" -srcfolder "ComeBack Phone.app" -ov -format UDZO "dist/${NAME}.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -94,7 +111,7 @@ jobs:
       - name: Extract binary
         run: |
           set -e
-          tar -xzf dist-bin/comeback-phone-linux-x86_64.tar.gz
+          tar -xzf dist-bin/comeback-phone-*.tar.gz --strip-components=1
           chmod +x comeback-phone
           test -x comeback-phone
 

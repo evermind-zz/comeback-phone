@@ -155,6 +155,8 @@ The WAV files themselves are correct — `ffprobe` reports `8000 Hz, 1 channels,
 
 The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm/nfpm.yaml`.
 
+Standalone archives are named `comeback-phone-<version>-<platform>` (for example `comeback-phone-0.2.0-linux-x86_64.tar.gz`) and extract into a directory of the same name containing the binary and the README. The macOS `.app.tar.gz` and `.dmg` keep the `ComeBack Phone.app` bundle at the root.
+
 `.github/workflows/baresip-build.yml` cross-builds the Baresip fork. It runs on demand and is called by the release workflow, so the tarballs are attached to the same GitHub release as the dialer packages. Set the `baresip_repo` input to your fork URL and `baresip_ref` to the branch/tag. It builds six architectures × two variants:
 
 | Target | Toolchain prefix | Notes |
@@ -169,6 +171,8 @@ The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/
 Each variant is built `dynamic` (shared libs + module `.so` files) and `static` (single static binary). The build chain compiles zlib, libsodium, mbedTLS (instead of OpenSSL) and libre from source into a per-target sysroot, then builds baresip with only `ctrl_tcp`, `netaudio`, `g711`, `stdio`, `menu`, `account`, `stun`, `ice` and `uuid`.
 
 Dynamic tarballs bundle libre, libsodium and mbedTLS next to the binary and use an `$ORIGIN`-relative rpath, so they run after being unpacked anywhere; static tarballs contain one self-contained executable. The dependency build pins a libre commit and applies `scripts/patches/re-mbedtls.patch`, because libre's mbedTLS support does not link its own libraries.
+
+Every baresip tarball is named `baresip-<commit>-<target>-<variant>.tar.gz` and extracts into a directory of the same name. It contains `baresip.sh` (a location-independent launcher that also points the bundled config at the bundled modules), a sanitized `config/` example, `README-baresip-fork.md` and `README-comeback-phone.md`.
 
 ## Testing status
 
