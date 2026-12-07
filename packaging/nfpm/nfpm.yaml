@@ -4,16 +4,16 @@ platform: linux
 version: ${NFPM_VERSION}
 section: net
 priority: optional
-maintainer: ComeBack Phone <noreply@example.com>
+maintainer: evermind-zz <evermind@tuxfamily.org>
 description: |
   Native cross-platform GUI dialer for Baresip.
   Connects to the Baresip TCP control interface and sends/receives encrypted
   PCMA audio over UDP or TCP (ChaCha20-Poly1305).
-homepage: https://github.com/OWNER/phone-trap
+homepage: https://github.com/evermind-zz/comeback-phone
 license: MIT OR Apache-2.0
 
 depends:
-  - libc6 >= 2.34
+  - libc6 (>= 2.34)
   - libgl1
   - libvulkan1
   - libxkbcommon0
@@ -31,13 +31,16 @@ overrides:
 contents:
   - src: ${NFPM_BIN}
     dst: /usr/bin/comeback-phone
-    mode: 0755
+    file_info:
+      mode: 0755
     expand: true
 
   - src: ../linux/comeback-phone.desktop
     dst: /usr/share/applications/comeback-phone.desktop
-    mode: 0644
+    file_info:
+      mode: 0644
 
   - src: ../linux/comeback-phone.service
     dst: /usr/lib/systemd/user/comeback-phone.service
-    mode: 0644
+    file_info:
+      mode: 0644

@@ -2,7 +2,7 @@
 
 A native cross-platform VoIP dialer: a Rust desktop/headless client (`comeback-phone/`) that drives a Baresip fork over an encrypted TCP control channel and exchanges G.711 A-law voice over an encrypted UDP channel. Baresip remains the SIP user agent; the dialer handles remote control, audio transport, recording, and DSP (noise suppression, echo cancellation, AGC, silence gate).
 
-The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.com/evermind-zz/baresip)): a password-gated `ctrl_tcp` module and a `netaudio` module that replaces the local sound card with the encrypted UDP transport (ChaCha20-Poly1305).
+The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.com/evermind-zz/baresip)): a password-gated `ctrl_tcp` module and a `netaudio` module that replaces the local sound card with the encrypted UDP/TCP transport (ChaCha20-Poly1305).
 
 ## Communication, Ports & Encryption
 
