@@ -31,7 +31,25 @@ fi
 
 fetch() {
   local url="$1" file="$2"
-  [ -f "$SRC/$file" ] || curl -fsSL --retry 3 "$url" -o "$SRC/$file"
+  local dest="$SRC/$file" tmp="$SRC/$file.part" attempt
+  # Reuse only a complete gzip archive; a previous partial or an HTML error
+  # page saved with HTTP 200 must not be trusted.
+  if [ -f "$dest" ] && gzip -t "$dest" >/dev/null 2>&1; then
+    return
+  fi
+  rm -f "$dest" "$tmp"
+  for attempt in 1 2 3 4 5; do
+    if curl -fsSL --max-time 300 "$url" -o "$tmp" \
+       && gzip -t "$tmp" >/dev/null 2>&1; then
+      mv "$tmp" "$dest"
+      return
+    fi
+    echo "download of $url failed (attempt $attempt), retrying" >&2
+    rm -f "$tmp"
+    sleep $((attempt * 5))
+  done
+  echo "could not download $url" >&2
+  exit 1
 }
 
 # --- zlib --------------------------------------------------------------------
