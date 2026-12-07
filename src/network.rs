@@ -174,6 +174,18 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// Constant-time byte comparison (the tag check must not leak a prefix match).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
     let v = hex_decode(s).ok()?;
     if v.len() != N {
@@ -495,7 +507,7 @@ pub async fn run(
                                 {
                                     // Verify the server knows the password before
                                     // trusting its ephemeral key.
-                                    if kx_server_tag(&auth_key, &kx.public, &server_pub) == tag {
+                                    if ct_eq(&kx_server_tag(&auth_key, &kx.public, &server_pub), &tag) {
                                         let shared = kx.shared_with(server_pub);
                                         crypto.lock().install_session(sid, shared);
                                         if send_ctrl(&mut wr, &crypto, &auth_msg).await.is_ok() {
