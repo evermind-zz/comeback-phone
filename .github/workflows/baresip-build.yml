@@ -76,6 +76,14 @@ jobs:
           git clone --depth 1 --branch "$BARESIP_REPO_REF" "$BARESIP_REPO_URL" baresip
           git -C baresip rev-parse HEAD > baresip-commit.txt
 
+      # All twelve jobs download the same archives. Cache only the tarballs
+      # (not the extracted trees, which contain per-target build directories).
+      - name: Cache dependency sources
+        uses: actions/cache@v4
+        with:
+          path: deps-src/*.tar.gz
+          key: baresip-deps-src-v1-${{ hashFiles('scripts/build-baresip-deps.sh', 'scripts/patches/re-mbedtls.patch') }}
+
       - name: Build dependencies for ${{ matrix.arch }} (${{ matrix.variant }})
         working-directory: ${{ github.workspace }}
         env:
