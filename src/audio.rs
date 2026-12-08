@@ -291,15 +291,13 @@ pub fn start(
         crossbeam_channel::Receiver<Vec<u8>>,
     ) = crossbeam_channel::bounded(100);
 
-    // Continuous 8kHz mono float queue for speaker playback (max ~400ms = 3200 samples)
-    let spk_queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
-    let spk_queue_cb = Arc::clone(&spk_queue);
-
-    // 8kHz mono i16 queue for sample-accurate speaker/mix recording, drained in
-    // lockstep with the 20ms (160-sample) mic frames (padded with silence when
-    // no speaker audio is arriving yet).
-    let spk_rec_queue: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::with_capacity(3200)));
-    let spk_rec_queue_mic = Arc::clone(&spk_rec_queue);
+    // Speaker audio and its recording copy flow through lock-free channels;
+    // the audio callbacks own the queues and never take a mutex.
+    let (spk_q_tx, spk_q_rx) = crossbeam_channel::bounded::<Vec<f32>>(32);
+    let (spk_rec_tx, spk_rec_rx) = crossbeam_channel::bounded::<Vec<i16>>(32);
+    // AEC render reference: fed by the speaker thread, consumed in order by
+    // the mic callback (which owns the denoiser).
+    let (render_tx, render_rx) = crossbeam_channel::bounded::<Vec<f32>>(16);
 
     // Recording writes are blocking file I/O; keep them out of the audio
     // callback by handing samples to a writer thread.
@@ -327,9 +325,8 @@ pub fn start(
     let mut accum: Vec<f32> = Vec::with_capacity(320);
     let mut mono_buf: Vec<f32> = Vec::new();
     let mut resampled_buf: Vec<f32> = Vec::new();
-    // The denoiser is shared with the speaker thread (AEC render reference).
-    let denoiser = Arc::new(Mutex::new(NoiseSuppressor::new()));
-    let denoiser_cb = Arc::clone(&denoiser);
+    let mut denoiser = NoiseSuppressor::new();
+    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(1600);
 
     let mic_controls = controls.clone();
     let in_stream = in_dev
@@ -358,6 +355,11 @@ pub fn start(
                 let out_len = resampler.process(&mono_buf, &mut resampled_buf);
                 let resampled = &resampled_buf[..out_len];
 
+                // Feed pending far-end frames to the AEC reference, in order.
+                while let Ok(render) = render_rx.try_recv() {
+                    denoiser.feed_render(&render);
+                }
+
                 // Noise suppression, echo cancellation and AGC are independent
                 // WebRTC stages; run the pipeline if any of them is enabled.
                 let noise = mic_controls.noise_cancel();
@@ -366,10 +368,17 @@ pub fn start(
                 let gate = mic_controls.silence_gate();
                 if noise || echo || agc || gate {
                     let strength = mic_controls.noise_strength();
-                    let mut ns = denoiser_cb.lock().unwrap();
-                    accum.extend_from_slice(&ns.process(resampled, noise, strength, echo, agc, gate));
+                    accum.extend_from_slice(&denoiser.process(resampled, noise, strength, echo, agc, gate));
                 } else {
                     accum.extend_from_slice(resampled);
+                }
+
+                // Drain the speaker-recording copy produced since last time.
+                while let Ok(chunk) = spk_rec_rx.try_recv() {
+                    spk_rec_local.extend(chunk);
+                }
+                while spk_rec_local.len() > 1600 {
+                    spk_rec_local.pop_front();
                 }
 
                 // Emit 160-sample (20ms) PCMA frames
@@ -384,10 +393,8 @@ pub fn start(
                         pcm[i] = v as i16;
                     }
                     let mut spk_pcm = [0i16; 160];
-                    if let Ok(mut rq) = spk_rec_queue_mic.lock() {
-                        for s in spk_pcm.iter_mut() {
-                            *s = rq.pop_front().unwrap_or(0);
-                        }
+                    for s in spk_pcm.iter_mut() {
+                        *s = spk_rec_local.pop_front().unwrap_or(0);
                     }
                     let mut mix = [0i16; 160];
                     for i in 0..160 {
@@ -411,6 +418,7 @@ pub fn start(
 
     // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
     let mut out_resampler = OutputResampler::new(out_rate);
+    let mut q: VecDeque<f32> = VecDeque::with_capacity(1600);
     let spk_controls = controls.clone();
     let out_stream = out_dev
         .build_output_stream(
@@ -418,7 +426,13 @@ pub fn start(
             move |data: &mut [f32], _| {
                 let gain = spk_controls.spk_volume();
                 let ch = out_channels.max(1);
-                let mut q = spk_queue_cb.lock().unwrap();
+                while let Ok(chunk) = spk_q_rx.try_recv() {
+                    q.extend(chunk);
+                }
+                // Cap at ~200ms to bound latency.
+                while q.len() > 1600 {
+                    q.pop_front();
+                }
                 let mut peak = 0.0f32;
                 for frame in data.chunks_mut(ch) {
                     let s = (out_resampler.next_sample(&mut q) * gain).clamp(-1.0, 1.0);
@@ -445,38 +459,23 @@ pub fn start(
         }
     });
 
-    // Speaker thread: receive PCMA frames from network -> decode -> push to 8kHz queue (and record)
+    // Speaker thread: receive PCMA frames from network -> decode -> forward
+    // to the playback callback, the recorder and the AEC reference.
     let spk_rec_controls = controls.clone();
-    let denoiser_spk = Arc::clone(&denoiser);
     std::thread::spawn(move || {
         while let Some(frame) = spk_rx.blocking_recv() {
             let n = frame.len().min(160);
             let mut pcm = [0i16; 160];
             codec::decode_alaw_to_pcm(&frame[..n], &mut pcm[..n]);
-            if let Ok(mut rq) = spk_rec_queue.lock() {
-                while rq.len() + n > 1600 {
-                    rq.pop_front();
-                }
-                for &s in &pcm[..n] {
-                    rq.push_back(s);
-                }
-            }
+            let _ = spk_rec_tx.try_send(pcm[..n].to_vec());
             // Feed the far-end signal to the AEC as its reference. This is the
             // audio the remote party is sending, i.e. what will come out of the
             // speaker and leak back into the microphone.
             let render: Vec<f32> = pcm[..n].iter().map(|&s| s as f32 / 32768.0).collect();
             if spk_rec_controls.echo_cancel() {
-                let mut ns = denoiser_spk.lock().unwrap();
-                ns.feed_render(&render);
+                let _ = render_tx.try_send(render.clone());
             }
-            let mut q = spk_queue.lock().unwrap();
-            // Cap queue at ~200ms (1600 samples) to bound latency
-            while q.len() + n > 1600 {
-                q.pop_front();
-            }
-            for s in render {
-                q.push_back(s);
-            }
+            let _ = spk_q_tx.try_send(render);
         }
     });
 
