@@ -162,25 +162,87 @@ pub enum AudioError {
     Stream(String),
 }
 
+/// Second-order section (RBJ cookbook low-pass).
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    fn lowpass(fc: f32, fs: f32, q: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * fc / fs;
+        let cos = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 - cos) / 2.0 / a0,
+            b1: (1.0 - cos) / a0,
+            b2: (1.0 - cos) / 2.0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
 /// Simple linear resampler for callback use (downsampling mic -> 8kHz).
+/// When decimating, a 4th-order Butterworth low-pass at 0.45x the output rate
+/// band-limits the signal first, otherwise everything above 4 kHz would alias
+/// into the voice band.
 struct CallbackResampler {
     ratio: f32,
     pos: f32,
     last_sample: f32,
+    anti_alias: Option<[Biquad; 2]>,
 }
 
 impl CallbackResampler {
     fn new(from_rate: u32, to_rate: u32) -> Self {
+        let anti_alias = (from_rate > to_rate).then(|| {
+            let fc = 0.45 * to_rate as f32;
+            let fs = from_rate as f32;
+            // Butterworth 4th order: two sections with these Q values.
+            [
+                Biquad::lowpass(fc, fs, 0.5412),
+                Biquad::lowpass(fc, fs, 1.3066),
+            ]
+        });
         Self {
             ratio: to_rate as f32 / from_rate as f32,
             pos: 0.0,
             last_sample: 0.0,
+            anti_alias,
         }
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32]) -> usize {
         let mut out_idx = 0;
-        for &sample in input {
+        for &raw in input {
+            let sample = match &mut self.anti_alias {
+                Some([first, second]) => second.process(first.process(raw)),
+                None => raw,
+            };
             self.pos += self.ratio;
             while self.pos >= 1.0 && out_idx < output.len() {
                 let t = self.pos - 1.0;
@@ -487,4 +549,36 @@ pub fn start(
         mic_name: resolved_mic_name,
         spk_name: resolved_spk_name,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    /// A tone above the 4 kHz Nyquist limit must be filtered out before
+    /// decimation instead of folding back into the voice band.
+    #[test]
+    fn downsample_suppresses_aliasing() {
+        let fs = 48_000u32;
+        let mut out = vec![0.0f32; 4800];
+        let mut tone_rms = |freq: f32| {
+            let mut r = CallbackResampler::new(fs, 8000);
+            let input: Vec<f32> = (0..4800)
+                .map(|n| (2.0 * std::f32::consts::PI * freq * n as f32 / fs as f32).sin())
+                .collect();
+            let n = r.process(&input, &mut out);
+            // Skip the filter warm-up.
+            rms(&out[100..n])
+        };
+        let low = tone_rms(1000.0);
+        let high = tone_rms(6000.0);
+        assert!(
+            high < low * 0.25,
+            "6 kHz should be attenuated: low={low} high={high}"
+        );
+    }
 }
