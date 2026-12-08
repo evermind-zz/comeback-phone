@@ -22,6 +22,7 @@ use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use std::net::UdpSocket as StdUdpSocket;
+use zeroize::Zeroize;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
@@ -41,6 +42,14 @@ struct CtrlCrypto {
     rx_key: [u8; KEY_LEN],
     tx_seq: u64,
     rx_seq: StrictSeq,
+}
+
+impl Drop for CtrlCrypto {
+    fn drop(&mut self) {
+        self.kx_shared.zeroize();
+        self.tx_key.zeroize();
+        self.rx_key.zeroize();
+    }
 }
 
 impl CtrlCrypto {

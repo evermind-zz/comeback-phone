@@ -21,6 +21,7 @@ use hkdf::Hkdf;
 use hkdf::hmac::{Hmac, Mac};
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey};
+use zeroize::Zeroize;
 
 pub const VERSION: u8 = 1;
 pub const SESSION_ID_LEN: usize = 16;
@@ -56,6 +57,13 @@ pub struct SessionKeys {
     pub tx_key: [u8; KEY_LEN],
     /// Server -> client key.
     pub rx_key: [u8; KEY_LEN],
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.tx_key.zeroize();
+        self.rx_key.zeroize();
+    }
 }
 
 /// Derive one 256-bit key from the password and a session id.
@@ -126,6 +134,15 @@ pub struct DerivedKeys {
     pub ctrl_s2c: [u8; KEY_LEN],
     pub audio_c2s: [u8; KEY_LEN],
     pub audio_s2c: [u8; KEY_LEN],
+}
+
+impl Drop for DerivedKeys {
+    fn drop(&mut self) {
+        self.ctrl_c2s.zeroize();
+        self.ctrl_s2c.zeroize();
+        self.audio_c2s.zeroize();
+        self.audio_s2c.zeroize();
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

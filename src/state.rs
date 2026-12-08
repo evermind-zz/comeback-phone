@@ -5,6 +5,7 @@ use crate::crypto::SessionKeys;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnStatus {
@@ -52,6 +53,12 @@ pub struct AppState {
     pub session: Option<SessionInfo>,
     pub logs: Vec<String>,
     pub audio_running: bool,
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 impl AppState {
