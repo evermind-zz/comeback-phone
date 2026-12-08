@@ -9,6 +9,5 @@ pub mod denoise;
 pub mod network;
 pub mod protocol;
 pub mod recorder;
-pub mod resampler;
 pub mod state;
 pub mod ui;
