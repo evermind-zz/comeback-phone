@@ -33,6 +33,35 @@
 - Use a long, strong control password: it also keys the handshake authentication
   and is therefore subject to offline guessing if a handshake is captured.
 
+### Security
+- Hardened the control channel after a full audit: the server installs audio
+  keys only after a client authenticates (previously any peer could derive them
+  from an unauthenticated X25519 exchange), password and handshake-tag
+  comparisons are constant time, failed logins are throttled across
+  connections, AEAD refuses to start without a password, and the password is
+  no longer logged.
+- Bounded control-frame sizes and fixed an out-of-bounds read in the netstring
+  parser; the dialer rejects oversized or overflowing length fields.
+- Removed peer-triggerable panics in hex decoding and short microphone frames.
+- Key material is zeroized on drop, and the credential fallback file is created
+  with 0600 permissions.
+
+### Performance
+- Audio callbacks are lock-free and allocation-free after warm-up: buffers are
+  preallocated, page-locked and reused, recordings are written by a dedicated
+  thread, and the speaker/recording queues use bounded channels.
+- Microphone downsampling applies a 4th-order anti-alias low-pass filter.
+- Network tasks wait on watch channels instead of polling every 100 ms.
+
+### Build and packaging
+- Release archives are named `comeback-phone-<version>-<platform>` and extract
+  into a folder of the same name (macOS keeps the `.app` at the root).
+- Baresip tarballs are named `baresip-<commit>-<target>-<variant>` and contain
+  `baresip.sh` (a location-independent launcher that points the bundled config
+  at the bundled modules), a sanitized config example and both READMEs.
+- The C dependency chain is built in Release mode from source (libsodium,
+  mbedTLS, pinned libre), with mirrored downloads and a shared source cache.
+
 ## 0.2.0
 
 ### Dialer
