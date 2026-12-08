@@ -139,27 +139,58 @@ fn fallback_secret_path() -> Option<PathBuf> {
 }
 
 fn write_fallback_file(path: &std::path::Path, password: &str) -> bool {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            // Create missing directories with 0700 from the start.
+            if std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
         if std::fs::create_dir_all(parent).is_err() {
             return false;
         }
-        // Lock down the directory too, so other users cannot list it.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
     }
-    if std::fs::write(path, password).is_err() {
-        return false;
-    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // mode() applies at creation time, unlike a chmod afterwards, which
+        // would leave a window at the default umask.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if file.write_all(password.as_bytes()).is_err() {
+            return false;
+        }
+        // Tighten a pre-existing file too.
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    // On Windows the user profile directory is ACL'd to the user by default,
-    // and the OS keyring is always available, so this fallback rarely triggers.
+    #[cfg(not(unix))]
+    {
+        // On Windows the user profile directory is ACL'd to the user by
+        // default, and the OS keyring is always available, so this fallback
+        // rarely triggers.
+        if std::fs::write(path, password).is_err() {
+            return false;
+        }
+    }
     true
 }
 
