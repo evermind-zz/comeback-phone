@@ -162,6 +162,27 @@ pub enum AudioError {
     Stream(String),
 }
 
+/// Best-effort page locking for real-time buffers. Prevents minor page faults
+/// in the audio callbacks; needs enough RLIMIT_MEMLOCK or CAP_IPC_LOCK.
+#[cfg(unix)]
+fn lock_pages<T>(ptr: *const T, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    // SAFETY: callers pass the base of a live allocation of at least `bytes`.
+    if unsafe { libc::mlock(ptr as *const libc::c_void, bytes) } != 0 {
+        tracing::debug!("audio: mlock failed: {}", std::io::Error::last_os_error());
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_pages<T>(_ptr: *const T, _bytes: usize) {}
+
+/// Lock every page of a Vec's allocation (after it has been touched).
+fn lock_vec<T>(v: &Vec<T>) {
+    lock_pages(v.as_ptr(), v.capacity() * std::mem::size_of::<T>());
+}
+
 /// Second-order section (RBJ cookbook low-pass).
 struct Biquad {
     b0: f32,
@@ -311,7 +332,7 @@ impl OutputResampler {
 pub fn start(
     mic_name: Option<&str>,
     spk_name: Option<&str>,
-    mic_tx: mpsc::Sender<Vec<u8>>,
+    mic_tx: mpsc::Sender<[u8; 160]>,
     mut spk_rx: mpsc::Receiver<Vec<u8>>,
     controls: AudioControls,
 ) -> Result<AudioHandles, AudioError> {
@@ -347,10 +368,21 @@ pub fn start(
     let out_rate = out_cfg.sample_rate();
     let out_channels = out_cfg.channels() as usize;
 
+    // Precompute the largest callback the device can hand us, so every
+    // real-time buffer is allocated once and never grows inside the callback.
+    let max_in_frames = match in_cfg.buffer_size() {
+        cpal::SupportedBufferSize::Range { max, .. } => *max as usize,
+        cpal::SupportedBufferSize::Unknown => (in_rate / 10) as usize, // 100 ms
+    }
+    .max((in_rate / 50) as usize); // at least one 20 ms period
+    let max_resampled = ((max_in_frames as f64 * 8000.0 / in_rate.max(1) as f64).ceil()
+        as usize)
+        + 16;
+
     // Channel for PCMA frames from mic callback to network thread
     let (pcma_tx, pcma_rx): (
-        crossbeam_channel::Sender<Vec<u8>>,
-        crossbeam_channel::Receiver<Vec<u8>>,
+        crossbeam_channel::Sender<[u8; 160]>,
+        crossbeam_channel::Receiver<[u8; 160]>,
     ) = crossbeam_channel::bounded(100);
 
     // Speaker audio and its recording copy flow through lock-free channels;
@@ -384,11 +416,33 @@ pub fn start(
 
     // Callback-local state: owned by the audio callback, no locks needed.
     let mut resampler = CallbackResampler::new(in_rate, 8000);
-    let mut accum: Vec<f32> = Vec::with_capacity(320);
-    let mut mono_buf: Vec<f32> = Vec::new();
-    let mut resampled_buf: Vec<f32> = Vec::new();
+    let mut accum: Vec<f32> = Vec::with_capacity(max_resampled + 160);
+    let mut cleaned_buf: Vec<f32> = Vec::with_capacity(max_resampled);
+    let mut mono_buf: Vec<f32> = Vec::with_capacity(max_in_frames);
+    let mut resampled_buf: Vec<f32> = Vec::with_capacity(max_resampled);
+
+    // Touch every page now, then lock it, so the callbacks cannot fault.
+    mono_buf.resize(max_in_frames, 0.0);
+    resampled_buf.resize(max_resampled, 0.0);
+    cleaned_buf.resize(max_resampled, 0.0);
+    accum.resize(max_resampled + 160, 0.0);
+    for v in [&mono_buf, &resampled_buf, &cleaned_buf, &accum] {
+        lock_vec(v);
+    }
+    mono_buf.clear();
+    cleaned_buf.clear();
+    accum.clear();
     let mut denoiser = NoiseSuppressor::new();
-    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(1600);
+    // Prime the DSP state so its internal buffers are warm too.
+    let _ = denoiser.process(&[0.0f32; 160], true, 0.35, true, true, true);
+    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(2048);
+    spk_rec_local.extend(std::iter::repeat_n(0i16, 2048));
+    {
+        let (a, b) = spk_rec_local.as_slices();
+        lock_pages(a.as_ptr(), std::mem::size_of_val(a));
+        lock_pages(b.as_ptr(), std::mem::size_of_val(b));
+    }
+    spk_rec_local.clear();
 
     let mic_controls = controls.clone();
     let in_stream = in_dev
@@ -430,7 +484,10 @@ pub fn start(
                 let gate = mic_controls.silence_gate();
                 if noise || echo || agc || gate {
                     let strength = mic_controls.noise_strength();
-                    accum.extend_from_slice(&denoiser.process(resampled, noise, strength, echo, agc, gate));
+                    denoiser.process_into(
+                        resampled, noise, strength, echo, agc, gate, &mut cleaned_buf,
+                    );
+                    accum.extend_from_slice(&cleaned_buf);
                 } else {
                     accum.extend_from_slice(resampled);
                 }
@@ -469,7 +526,7 @@ pub fn start(
                     let _ = rec_tx.try_send((RecTarget::Mix, mix));
                     let mut alaw = [0u8; 160];
                     codec::encode_pcm_to_alaw(&pcm, &mut alaw);
-                    let _ = pcma_tx.try_send(alaw.to_vec());
+                    let _ = pcma_tx.try_send(alaw);
                 }
             },
             |e| tracing::error!("input stream error: {}", e),
@@ -480,7 +537,14 @@ pub fn start(
 
     // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
     let mut out_resampler = OutputResampler::new(out_rate);
-    let mut q: VecDeque<f32> = VecDeque::with_capacity(1600);
+    let mut q: VecDeque<f32> = VecDeque::with_capacity(2048);
+    q.extend(std::iter::repeat_n(0.0f32, 2048));
+    {
+        let (a, b) = q.as_slices();
+        lock_pages(a.as_ptr(), std::mem::size_of_val(a));
+        lock_pages(b.as_ptr(), std::mem::size_of_val(b));
+    }
+    q.clear();
     let spk_controls = controls.clone();
     let out_stream = out_dev
         .build_output_stream(

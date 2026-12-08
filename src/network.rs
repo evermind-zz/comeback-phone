@@ -208,7 +208,7 @@ fn hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
 pub async fn run(
     cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
     event_tx: crossbeam_channel::Sender<ControlEvent>,
-    mic_pcma_rx: mpsc::Receiver<Vec<u8>>,
+    mic_pcma_rx: mpsc::Receiver<[u8; 160]>,
     spk_pcma_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<tokio::sync::Mutex<AppState>>,
 ) {
@@ -318,12 +318,7 @@ pub async fn run(
                         tracing::debug!("audio: sent {} mic packets", seq_counter);
                     }
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    if frame.len() < AUDIO_PAYLOAD {
-                        tracing::debug!("net: mic frame too short ({} bytes), dropping", frame.len());
-                        continue;
-                    }
-                    let mut payload = [0u8; AUDIO_PAYLOAD];
-                    payload.copy_from_slice(&frame[..AUDIO_PAYLOAD]);
+                    let payload: [u8; AUDIO_PAYLOAD] = frame;
                     let pkt = encrypt_packet(&sess.keys, seq_counter, ts, &payload);
                     if sess.transport == AudioTransport::Tcp {
                         if tcp_mic_tx.try_send(pkt).is_err() {

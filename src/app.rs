@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 pub struct ComeBackPhoneApp {
     pub cmd_tx: Sender<ControlCmd>,
     pub event_rx: Receiver<ControlEvent>,
-    pub mic_tx: mpsc::Sender<Vec<u8>>,
+    pub mic_tx: mpsc::Sender<[u8; 160]>,
     pub spk_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub state: Arc<tokio::sync::Mutex<AppState>>,
     pub rt: Handle,
@@ -30,7 +30,7 @@ impl ComeBackPhoneApp {
     pub fn new(
         cmd_tx: Sender<ControlCmd>,
         event_rx: Receiver<ControlEvent>,
-        mic_tx: mpsc::Sender<Vec<u8>>,
+        mic_tx: mpsc::Sender<[u8; 160]>,
         spk_rx: mpsc::Receiver<Vec<u8>>,
         state: Arc<tokio::sync::Mutex<AppState>>,
         rt: Handle,

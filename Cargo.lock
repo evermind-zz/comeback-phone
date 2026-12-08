@@ -879,6 +879,7 @@ dependencies = [
  "egui",
  "hkdf",
  "keyring",
+ "libc",
  "parking_lot",
  "rand",
  "rustyline",

@@ -111,7 +111,6 @@ struct Stages {
 pub struct NoiseSuppressor {
     apm: AudioProcessing,
     in_buf: VecDeque<f32>,
-    out_buf: VecDeque<f32>,
     render_buf: VecDeque<f32>,
     gate: SilenceGate,
     stages: Stages,
@@ -133,7 +132,6 @@ impl NoiseSuppressor {
         Self {
             apm: build_engine(stages),
             in_buf: VecDeque::with_capacity(FRAME * 4),
-            out_buf: VecDeque::with_capacity(FRAME * 4),
             render_buf: VecDeque::with_capacity(FRAME * 4),
             gate: SilenceGate::new(),
             stages,
@@ -199,6 +197,25 @@ impl NoiseSuppressor {
         agc: bool,
         silence_gate: bool,
     ) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.process_into(input, noise, strength, echo, agc, silence_gate, &mut out);
+        out
+    }
+
+    /// Like [`Self::process`], but appends to `out` (cleared first). The audio
+    /// callback uses this to avoid allocating on every 10 ms frame.
+    #[allow(clippy::too_many_arguments)] // mirrors process() plus the sink
+    pub fn process_into(
+        &mut self,
+        input: &[f32],
+        noise: bool,
+        strength: f32,
+        echo: bool,
+        agc: bool,
+        silence_gate: bool,
+        out_sink: &mut Vec<f32>,
+    ) {
+        out_sink.clear();
         self.configure(noise, strength, echo, agc, silence_gate);
         self.in_buf.extend(input.iter().copied());
 
@@ -207,21 +224,19 @@ impl NoiseSuppressor {
             for s in frame.iter_mut() {
                 *s = self.in_buf.pop_front().unwrap();
             }
-            let mut out = [0.0f32; FRAME];
+            let mut processed = [0.0f32; FRAME];
             let src: [&[f32]; 1] = [&frame[..]];
-            let mut dest: [&mut [f32]; 1] = [&mut out[..]];
+            let mut dest: [&mut [f32]; 1] = [&mut processed[..]];
             if self.apm.process_capture_f32(&src, &mut dest).is_err() {
                 // On any processing error, pass the input through untouched
                 // rather than dropping audio.
-                out = frame;
+                processed = frame;
             }
             if self.stages.silence_gate {
-                self.gate.apply(&mut out);
+                self.gate.apply(&mut processed);
             }
-            self.out_buf.extend(out.iter().copied());
+            out_sink.extend(processed.iter().copied());
         }
-
-        self.out_buf.drain(..).collect()
     }
 }
 
