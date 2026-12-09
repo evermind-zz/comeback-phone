@@ -63,7 +63,8 @@ CXX_TARGET="${CC_TARGET%gcc}g++"
 export CXX="$CXX_TARGET"
 export AR="${TARGET}-ar"
 export RANLIB="${TARGET}-ranlib"
-export CFLAGS="-O2 -fPIC"
+# EXTRA_CFLAGS lets the CI matrix tune for a specific device.
+export CFLAGS="-O2 -fPIC ${EXTRA_CFLAGS:-}"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
 export PKG_CONFIG_LIBDIR="$PREFIX/lib"
 

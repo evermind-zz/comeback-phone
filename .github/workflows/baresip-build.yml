@@ -74,6 +74,9 @@ jobs:
           - { target: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,   arch: armv7hf,   variant: static }
           - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: dynamic }
           - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: static }
+          # FRITZ!Box 7590: GRX550, MIPS32r2 InterAptiv 34Kc, big-endian.
+          # FRITZ!OS uses uClibc, so only the static binary is usable there.
+          - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: fritz7590, variant: static, cflags: '-march=mips32r2 -mno-mips16 -mno-micromips' }
           - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: dynamic }
           - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: static }
 
@@ -108,6 +111,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           CC_TARGET: ${{ matrix.cc }}
           VARIANT: ${{ matrix.variant }}
+          EXTRA_CFLAGS: ${{ matrix.cflags || '' }}
         run: bash scripts/build-baresip-deps.sh
 
       - name: Build baresip for ${{ matrix.arch }} (${{ matrix.variant }})
@@ -115,6 +119,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           CC_TARGET: ${{ matrix.cc }}
           VARIANT: ${{ matrix.variant }}
+          EXTRA_CFLAGS: ${{ matrix.cflags || '' }}
         run: bash scripts/build-baresip.sh
 
       - name: Smoke-test x86_64 dynamic build

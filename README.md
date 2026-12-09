@@ -157,7 +157,7 @@ The `.deb`/`.rpm` packages are produced with [nfpm](https://nfpm.goreleaser.com/
 
 Standalone archives are named `comeback-phone-<version>-<platform>` (for example `comeback-phone-0.2.0-linux-x86_64.tar.gz`) and extract into a directory of the same name containing the binary and the README. The macOS `.app.tar.gz` and `.dmg` keep the `ComeBack Phone.app` bundle at the root.
 
-`.github/workflows/baresip-build.yml` cross-builds the Baresip fork. It runs on demand and is called by the release workflow, so the tarballs are attached to the same GitHub release as the dialer packages. Set the `baresip_repo` input to your fork URL and `baresip_ref` to the branch/tag. It builds six architectures × two variants:
+`.github/workflows/baresip-build.yml` cross-builds the Baresip fork. It runs on demand and is called by the release workflow, so the tarballs are attached to the same GitHub release as the dialer packages. Set the `baresip_repo` input to your fork URL and `baresip_ref` to the branch/tag. It builds six architectures × two variants, plus a static-only FRITZ!Box 7590 build:
 
 | Target | Toolchain prefix | Notes |
 |---|---|---|
@@ -167,6 +167,7 @@ Standalone archives are named `comeback-phone-<version>-<platform>` (for example
 | `armv7hf` | `arm-linux-gnueabihf-gcc` | 32-bit ARM hard-float |
 | `mips_be` | `mips-linux-gnu-gcc` | big-endian MIPS (FRITZ!Box) |
 | `mipsel_le` | `mipsel-linux-gnu-gcc` | little-endian MIPS |
+| `fritz7590` | `mips-linux-gnu-gcc` | FRITZ!Box 7590 (GRX550, MIPS32r2 InterAptiv), static only: FRITZ!OS uses uClibc |
 
 Each variant is built `dynamic` (shared libs + module `.so` files) and `static` (single static binary). The build chain compiles zlib, libsodium, mbedTLS (instead of OpenSSL) and libre from source into a per-target sysroot, then builds baresip with only `ctrl_tcp`, `netaudio`, `g711`, `stdio`, `menu`, `account`, `stun`, `ice` and `uuid`.
 
