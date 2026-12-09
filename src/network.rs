@@ -90,7 +90,13 @@ impl CtrlCrypto {
 
     fn open(&mut self, payload: &[u8]) -> Option<CtrlMessage> {
         let json = if self.enabled && self.ready {
-            let (seq, _ts, pt) = decrypt_frame(&self.rx_key, &self.session_id, payload).ok()?;
+            let (seq, _ts, pt) = match decrypt_frame(&self.rx_key, &self.session_id, payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!("net: control decrypt failed: {e}");
+                    return None;
+                }
+            };
             if !self.rx_seq.accept(seq) {
                 tracing::debug!("net: control replay rejected: seq={}", seq);
                 return None;
@@ -99,7 +105,14 @@ impl CtrlCrypto {
         } else {
             payload.to_vec()
         };
-        from_json(&json)
+        let msg = from_json(&json);
+        if msg.is_none() {
+            tracing::debug!(
+                "net: control JSON decode failed: {}",
+                String::from_utf8_lossy(&json)
+            );
+        }
+        msg
     }
 }
 
