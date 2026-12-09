@@ -74,9 +74,11 @@ jobs:
           - { target: arm-linux-gnueabihf, cc: arm-linux-gnueabihf-gcc,   arch: armv7hf,   variant: static }
           - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: dynamic }
           - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: mips_be,   variant: static }
-          # FRITZ!Box 7590: GRX550, MIPS32r2 InterAptiv 34Kc, big-endian.
-          # FRITZ!OS uses uClibc, so only the static binary is usable there.
-          - { target: mips-linux-gnu,      cc: mips-linux-gnu-gcc,        arch: fritz7590, variant: static, cflags: '-march=mips32r2 -mno-mips16 -mno-micromips' }
+          # FRITZ!Box 7590: GRX550, MIPS32r2 InterAptiv 34Kc, big-endian, no FPU.
+          # The OpenWrt xrx500 SDK matches the SoC (soft-float musl); Debian's
+          # glibc MIPS toolchain is hard-float and crashes with SIGILL there.
+          # FRITZ!OS uses uClibc, so only the static binary is usable.
+          - { target: mips-linux-gnu,      cc: mips-openwrt-linux-musl-gcc, arch: fritz7590, variant: static, tool_prefix: 'mips-openwrt-linux-musl-', cflags: '-march=34kc -mtune=34kc' }
           - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: dynamic }
           - { target: mipsel-linux-gnu,    cc: mipsel-linux-gnu-gcc,      arch: mipsel_le, variant: static }
 
@@ -87,12 +89,35 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config git curl ca-certificates \
+            build-essential cmake ninja-build pkg-config git curl ca-certificates zstd \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross \
             gcc-i686-linux-gnu g++-i686-linux-gnu libc6-dev-i386-cross \
             gcc-mips-linux-gnu g++-mips-linux-gnu libc6-dev-mips-cross \
             gcc-mipsel-linux-gnu g++-mipsel-linux-gnu libc6-dev-mipsel-cross
+
+      # The 7590 build uses the OpenWrt SDK for the xrx500 SoC instead of the
+      # Debian MIPS toolchain. The SDK tarball is pinned by SHA256 and cached.
+      - name: Cache OpenWrt SDK (fritz7590)
+        if: matrix.arch == 'fritz7590'
+        uses: actions/cache@v4
+        with:
+          path: owrt-sdk.tar.zst
+          key: owrt-sdk-xrx500-gcc-15.3.0-musl-f666e51cc22f
+
+      - name: Set up OpenWrt SDK (fritz7590)
+        if: matrix.arch == 'fritz7590'
+        run: |
+          set -e
+          SDK_URL="https://firmware.ffmuc.net/xrx500/targets/intel-mips/xrx500/openwrt-sdk-intel-mips-xrx500_gcc-15.3.0_musl.Linux-x86_64.tar.zst"
+          SDK_SHA256="f666e51cc22ffc894cc991a2168483f42dde350846605d2f64e4718da1898501"
+          [ -f owrt-sdk.tar.zst ] || curl -fsSL --retry 3 "$SDK_URL" -o owrt-sdk.tar.zst
+          echo "$SDK_SHA256  owrt-sdk.tar.zst" | sha256sum -c -
+          mkdir -p owrt-sdk
+          tar --zstd -xf owrt-sdk.tar.zst -C owrt-sdk
+          SDK_DIR="$(echo "$PWD"/owrt-sdk/openwrt-sdk-*)"
+          echo "STAGING_DIR=$SDK_DIR/staging_dir" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/staging_dir/toolchain-mips_24kc_gcc-15.3.0_musl/bin" >> "$GITHUB_PATH"
 
       - name: Clone the baresip fork
         run: |
@@ -112,6 +137,7 @@ jobs:
           CC_TARGET: ${{ matrix.cc }}
           VARIANT: ${{ matrix.variant }}
           EXTRA_CFLAGS: ${{ matrix.cflags || '' }}
+          TOOL_PREFIX: ${{ matrix.tool_prefix || '' }}
         run: bash scripts/build-baresip-deps.sh
 
       - name: Build baresip for ${{ matrix.arch }} (${{ matrix.variant }})
@@ -120,6 +146,7 @@ jobs:
           CC_TARGET: ${{ matrix.cc }}
           VARIANT: ${{ matrix.variant }}
           EXTRA_CFLAGS: ${{ matrix.cflags || '' }}
+          TOOL_PREFIX: ${{ matrix.tool_prefix || '' }}
         run: bash scripts/build-baresip.sh
 
       - name: Smoke-test x86_64 dynamic build

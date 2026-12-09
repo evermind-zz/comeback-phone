@@ -61,8 +61,10 @@ mkdir -p "$PREFIX"
 export CC="$CC_TARGET"
 CXX_TARGET="${CC_TARGET%gcc}g++"
 export CXX="$CXX_TARGET"
-export AR="${TARGET}-ar"
-export RANLIB="${TARGET}-ranlib"
+# Tool prefix defaults to the target triple; OpenWrt toolchains use their own.
+TOOL_PREFIX="${TOOL_PREFIX:-${TARGET}-}"
+export AR="${TOOL_PREFIX}ar"
+export RANLIB="${TOOL_PREFIX}ranlib"
 # EXTRA_CFLAGS lets the CI matrix tune for a specific device.
 export CFLAGS="-O2 -fPIC ${EXTRA_CFLAGS:-}"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"

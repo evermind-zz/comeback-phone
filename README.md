@@ -167,7 +167,7 @@ Standalone archives are named `comeback-phone-<version>-<platform>` (for example
 | `armv7hf` | `arm-linux-gnueabihf-gcc` | 32-bit ARM hard-float |
 | `mips_be` | `mips-linux-gnu-gcc` | big-endian MIPS (FRITZ!Box) |
 | `mipsel_le` | `mipsel-linux-gnu-gcc` | little-endian MIPS |
-| `fritz7590` | `mips-linux-gnu-gcc` | FRITZ!Box 7590 (GRX550, MIPS32r2 InterAptiv), static only: FRITZ!OS uses uClibc |
+| `fritz7590` | OpenWrt xrx500 SDK | FRITZ!Box 7590 (GRX550, MIPS32r2 InterAptiv, no FPU), static only: soft-float musl toolchain |
 
 Each variant is built `dynamic` (shared libs + module `.so` files) and `static` (single static binary). The build chain compiles zlib, libsodium, mbedTLS (instead of OpenSSL) and libre from source into a per-target sysroot, then builds baresip with only `ctrl_tcp`, `netaudio`, `g711`, `stdio`, `menu`, `account`, `stun`, `ice` and `uuid`.
 
