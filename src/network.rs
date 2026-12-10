@@ -38,6 +38,7 @@ const NETSTRING_SLACK: usize = 64;
 const TCP_MIC_CHANNEL_CAPACITY: usize = 64;
 const TCP_MSG_CHANNEL_CAPACITY: usize = 32;
 const CMD_CHANNEL_CAPACITY: usize = 32;
+const COMMAND_POLL_MS: u64 = 10;
 
 /// Control-channel codec. Keys are derived from the ephemeral X25519 shared
 /// secret and the `session_id` returned by the server. The password is only
@@ -856,22 +857,15 @@ pub async fn run(
                                         let _ = session_tx.send(None);
                                         break 'conn;
                                     }
-                                    ControlCmd::Dial(n) => {
-                                        tracing::debug!("net: main: queue dial {}", n);
-                                        let _ = cmd_tx_sess.send(ControlCmd::Dial(n)).await;
+                                    // Connect is handled by the outer loop only.
+                                    ControlCmd::Connect => {}
+                                    // Everything else is the session task's job.
+                                    other => {
+                                        let _ = cmd_tx_sess.send(other).await;
                                     }
-                                    ControlCmd::Answer => { let _ = cmd_tx_sess.send(ControlCmd::Answer).await; }
-                                    ControlCmd::Hangup => { let _ = cmd_tx_sess.send(ControlCmd::Hangup).await; }
-                                    ControlCmd::Hold => { let _ = cmd_tx_sess.send(ControlCmd::Hold).await; }
-                                    ControlCmd::Resume => { let _ = cmd_tx_sess.send(ControlCmd::Resume).await; }
-                                    ControlCmd::SendDtmf(d) => { let _ = cmd_tx_sess.send(ControlCmd::SendDtmf(d)).await; }
-                                    ControlCmd::GetStatus => { let _ = cmd_tx_sess.send(ControlCmd::GetStatus).await; }
-                                    ControlCmd::GetCallState => { let _ = cmd_tx_sess.send(ControlCmd::GetCallState).await; }
-                                    ControlCmd::RequestAudioSession => { let _ = cmd_tx_sess.send(ControlCmd::RequestAudioSession).await; }
-                                    _ => {}
                                 }
                             }
-                            sleep(Duration::from_millis(10)).await;
+                            sleep(Duration::from_millis(COMMAND_POLL_MS)).await;
                         }
                         retry_delay = Duration::from_secs(1);
                 }

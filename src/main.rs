@@ -215,6 +215,27 @@ fn run_gui(config: AppConfig) {
     let _ = eframe::run_native("ComeBack Phone", options, Box::new(|_cc| Ok(Box::new(app))));
 }
 
+fn make_recorder(
+    path: &Option<String>,
+    slot: &Arc<std::sync::Mutex<Option<comeback_phone::recorder::SharedRecorder>>>,
+    label: &str,
+) -> Result<Option<comeback_phone::recorder::SharedRecorder>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let rec = comeback_phone::recorder::WavRecorder::create(
+        std::path::Path::new(path),
+        AUDIO_RATE,
+        1,
+    )
+    .map_err(|e| format!("{label}: cannot create {path}: {e}"))?;
+    let shared = comeback_phone::recorder::shared(rec);
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(shared.clone());
+    }
+    Ok(Some(shared))
+}
+
 fn run_headless(
     config: AppConfig,
     auto_dial: Option<String>,
@@ -256,70 +277,27 @@ fn run_headless(
         .with_agc(agc)
         .with_silence_gate(silence_gate);
 
-    // Optional speaker recorder
-    let spk_recorder = match &record_spk {
-        Some(path) => match comeback_phone::recorder::WavRecorder::create(
-            std::path::Path::new(path),
-            AUDIO_RATE,
-            1,
-        ) {
-            Ok(r) => {
-                let s = comeback_phone::recorder::shared(r);
-                if let Ok(mut g) = controls.spk_recorder.lock() {
-                    *g = Some(s.clone());
-                }
-                Some(s)
-            }
-            Err(e) => {
-                eprintln!("record: cannot create {}: {}", path, e);
-                return;
-            }
-        },
-        None => None,
+    // Optional recorders (speaker, microphone, mixed)
+    let spk_recorder = match make_recorder(&record_spk, &controls.spk_recorder, "record") {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
     };
-
-    // Optional mic recorder
-    let mic_recorder = match &record_mic {
-        Some(path) => match comeback_phone::recorder::WavRecorder::create(
-            std::path::Path::new(path),
-            AUDIO_RATE,
-            1,
-        ) {
-            Ok(r) => {
-                let s = comeback_phone::recorder::shared(r);
-                if let Ok(mut g) = controls.mic_recorder.lock() {
-                    *g = Some(s.clone());
-                }
-                Some(s)
-            }
-            Err(e) => {
-                eprintln!("record-mic: cannot create {}: {}", path, e);
-                return;
-            }
-        },
-        None => None,
+    let mic_recorder = match make_recorder(&record_mic, &controls.mic_recorder, "record-mic") {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
     };
-
-    // Optional mix recorder (speaker + mic mixed into one WAV)
-    let mix_recorder = match &record_mix {
-        Some(path) => match comeback_phone::recorder::WavRecorder::create(
-            std::path::Path::new(path),
-            AUDIO_RATE,
-            1,
-        ) {
-            Ok(r) => {
-                let s = comeback_phone::recorder::shared(r);
-                if let Ok(mut g) = controls.mix_recorder.lock() {
-                    *g = Some(s.clone());
-                }
-                Some(s)
-            }
-            Err(e) => {
-                eprintln!("record-mix: cannot create {}: {}", path, e);
-                return;
-            }
-        },
-        None => None,
+    let mix_recorder = match make_recorder(&record_mix, &controls.mix_recorder, "record-mix") {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
     };
 
     // Start audio capture/playback
