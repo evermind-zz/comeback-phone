@@ -12,3 +12,6 @@ pub mod recorder;
 pub mod state;
 pub mod timefmt;
 pub mod ui;
+
+#[cfg(test)]
+mod ui_kittest;

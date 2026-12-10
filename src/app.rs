@@ -109,6 +109,7 @@ pub struct ComeBackPhoneApp {
     audio_start_pending: bool,
     pending_persist: Option<(AppConfig, String)>,
     persist_task: Option<tokio::task::JoinHandle<()>>,
+    persist_enabled: bool,
     pending_record_action: Option<bool>,
     record_start_rx: Option<Receiver<Result<RecordStarted, String>>>,
     record_start_pending: bool,
@@ -126,6 +127,31 @@ impl ComeBackPhoneApp {
         spk_rx: mpsc::Receiver<Vec<u8>>,
         state: Arc<tokio::sync::Mutex<AppState>>,
         rt: Handle,
+    ) -> Self {
+        Self::new_impl(cmd_tx, event_rx, mic_tx, spk_rx, state, rt, true)
+    }
+
+    /// Construct without device enumeration or config persistence, for UI tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        cmd_tx: Sender<ControlCmd>,
+        event_rx: Receiver<ControlEvent>,
+        mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
+        spk_rx: mpsc::Receiver<Vec<u8>>,
+        state: Arc<tokio::sync::Mutex<AppState>>,
+        rt: Handle,
+    ) -> Self {
+        Self::new_impl(cmd_tx, event_rx, mic_tx, spk_rx, state, rt, false)
+    }
+
+    fn new_impl(
+        cmd_tx: Sender<ControlCmd>,
+        event_rx: Receiver<ControlEvent>,
+        mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
+        spk_rx: mpsc::Receiver<Vec<u8>>,
+        state: Arc<tokio::sync::Mutex<AppState>>,
+        rt: Handle,
+        persistent: bool,
     ) -> Self {
         let (mute, mic_vol, spk_vol, noise_cancel, noise_strength, echo_cancel, agc, silence_gate) = {
             let st = rt.block_on(state.lock());
@@ -146,7 +172,9 @@ impl ComeBackPhoneApp {
             .with_agc(agc)
             .with_silence_gate(silence_gate);
         let (device_tx, device_rx) = crossbeam_channel::bounded(RESULT_CHANNEL_CAPACITY);
-        spawn_device_refresh(device_tx.clone());
+        if persistent {
+            spawn_device_refresh(device_tx.clone());
+        }
         Self {
             cmd_tx,
             event_rx,
@@ -172,11 +200,12 @@ impl ComeBackPhoneApp {
             cached_spks: Vec::new(),
             device_tx,
             device_rx,
-            device_refresh_pending: true,
+            device_refresh_pending: persistent,
             audio_start_rx: None,
             audio_start_pending: false,
             pending_persist: None,
             persist_task: None,
+            persist_enabled: persistent,
             pending_record_action: None,
             record_start_rx: None,
             record_start_pending: false,
@@ -216,6 +245,9 @@ impl ComeBackPhoneApp {
     }
 
     pub fn request_persist(&mut self, config: AppConfig, password: String) {
+        if !self.persist_enabled {
+            return;
+        }
         self.pending_persist = Some((config, password));
     }
 

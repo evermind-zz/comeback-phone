@@ -38,6 +38,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["full", "test-util"] }
+egui_kittest = "0.37"
 
 [profile.release]
 opt-level = 3

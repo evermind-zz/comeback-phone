@@ -274,6 +274,9 @@ fn keypad_key(
         egui::vec2(width, KEYPAD_BUTTON_HEIGHT),
         egui::Sense::click(),
     );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, digit)
+    });
     let fill = if !enabled || response.is_pointer_button_down_on() {
         COLOR_KEY_DISABLED
     } else if response.hovered() {

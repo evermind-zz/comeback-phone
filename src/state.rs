@@ -75,6 +75,11 @@ impl Drop for AppState {
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
         let password = crate::config::load_password().unwrap_or_default();
+        Self::with_password(config, password)
+    }
+
+    /// Build state with an explicit password, bypassing the OS keyring.
+    pub fn with_password(config: AppConfig, password: String) -> Self {
         let mute = config.mute;
         Self {
             config,
