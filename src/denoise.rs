@@ -138,6 +138,12 @@ impl NoiseSuppressor {
         }
     }
 
+    /// Reserve scratch capacity so the audio callback never reallocates.
+    pub fn reserve(&mut self, samples: usize) {
+        self.in_buf.reserve(samples);
+        self.render_buf.reserve(samples);
+    }
+
     /// Update which stages run. Reconfigures the engine only on change.
     fn configure(
         &mut self,

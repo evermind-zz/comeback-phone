@@ -392,6 +392,7 @@ impl MicPipeline {
         accum.clear();
 
         let mut denoiser = NoiseSuppressor::new();
+        denoiser.reserve(max_resampled);
         // Prime the DSP state so its internal buffers are faulted in too.
         let _ = denoiser.process(
             &[0.0f32; FRAME_SAMPLES],
