@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.4.0 (unreleased)
+
+### Security
+- Recordings are created with 0600 permissions, malformed control/audio frames
+  are rejected instead of growing buffers, and sensitive payloads are never
+  logged.
+- Dedicated security review follow-ups: headless mode updates the shared call
+  state (voice was never transmitted headless), and the audio streams accept
+  every common device sample format.
+
+### Performance
+- Audio callbacks allocate nothing after warm-up: device buffers, DSP scratch
+  and queues are sized once, page-locked and reused, including the sonora
+  buffers.
+
+## 0.3.0
 
 - Optional TCP audio transport: `[len:2 BE]`-prefixed AEAD frames on a
   dedicated connection (`netaudio_tcp_port`, `TCP_NODELAY`, small buffers).
