@@ -617,7 +617,10 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 .fill(mute_fill)
                 .min_size([secondary_btn_w, SECONDARY_BUTTON_HEIGHT].into());
             if ui.add_enabled(audio_running, mute_button).clicked() {
-                st.mute.store(!muted, std::sync::atomic::Ordering::Relaxed);
+                let muted = !muted;
+                st.mute.store(muted, std::sync::atomic::Ordering::Relaxed);
+                st.config.mute = muted;
+                persist_requested = true;
             }
 
             let record_label = if record_stop_pending {

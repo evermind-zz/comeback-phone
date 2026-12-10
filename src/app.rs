@@ -108,6 +108,7 @@ pub struct ComeBackPhoneApp {
     audio_start_rx: Option<Receiver<Result<AudioHandles, String>>>,
     audio_start_pending: bool,
     pending_persist: Option<(AppConfig, String)>,
+    persist_task: Option<tokio::task::JoinHandle<()>>,
     pending_record_action: Option<bool>,
     record_start_rx: Option<Receiver<Result<RecordStarted, String>>>,
     record_start_pending: bool,
@@ -175,6 +176,7 @@ impl ComeBackPhoneApp {
             audio_start_rx: None,
             audio_start_pending: false,
             pending_persist: None,
+            persist_task: None,
             pending_record_action: None,
             record_start_rx: None,
             record_start_pending: false,
@@ -218,18 +220,24 @@ impl ComeBackPhoneApp {
     }
 
     fn process_pending_persist(&mut self) {
+        if self.pending_persist.is_none() {
+            return;
+        }
+        if self
+            .persist_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        self.persist_task = None;
         let Some((config, password)) = self.pending_persist.take() else {
             return;
         };
         let state = self.state.clone();
-        self.rt.spawn(async move {
+        self.persist_task = Some(self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                crate::config::store_password(&password)
-                    .map_err(|e| format!("password store failed: {e}"))?;
-                config
-                    .save()
-                    .map_err(|e| format!("config save failed: {e}"))?;
-                Ok::<(), String>(())
+                persist_config_and_password(&config, &password)
             })
             .await;
             let message = match result {
@@ -241,7 +249,21 @@ impl ComeBackPhoneApp {
                 let mut st = state.lock().await;
                 st.log(message);
             }
-        });
+        }));
+    }
+
+    /// Flush queued persistence synchronously during shutdown.
+    fn flush_pending_persist(&mut self) {
+        if let Some(task) = self.persist_task.take() {
+            let _ = self.rt.block_on(task);
+        }
+        let Some((config, password)) = self.pending_persist.take() else {
+            return;
+        };
+        if let Err(e) = persist_config_and_password(&config, &password) {
+            let mut st = self.rt.block_on(self.state.lock());
+            st.log(e);
+        }
     }
 
     pub fn request_record_toggle(&mut self) {
@@ -482,8 +504,23 @@ impl ComeBackPhoneApp {
     /// Finalize WAV files synchronously. Used only from Drop, where the
     /// application is already shutting down.
     fn finish_recording(&mut self, clear_persisted: bool) {
-        if self.record_start_pending || self.record_stop_pending {
-            // Background start/stop owns the recorder state; do not race it.
+        if self.record_stop_pending {
+            // An explicit stop may still be finalizing. Wait for it so the
+            // "record on startup" flag reflects the user's last action.
+            if let Some(rx) = self.record_stop_rx.take()
+                && let Ok(finished) = rx.recv()
+            {
+                self.record_stop_pending = false;
+                if finished.clear_persisted {
+                    let mut st = self.rt.block_on(self.state.lock());
+                    st.config.record_enabled = false;
+                    let _ = st.config.save();
+                }
+            }
+            return;
+        }
+        if self.record_start_pending {
+            // Background start owns the recorder state; do not race it.
             if self.recording {
                 clear_recorder_slots(&self.audio_controls);
                 self.recording = false;
@@ -519,6 +556,28 @@ impl ComeBackPhoneApp {
             }
             self.record_stop_pending = false;
         }
+    }
+}
+
+fn persist_config_and_password(config: &AppConfig, password: &str) -> Result<(), String> {
+    // Evaluate both unconditionally: a keyring failure must never prevent the
+    // non-sensitive settings from being written.
+    let config_result = config
+        .save()
+        .map_err(|e| format!("config save failed: {e}"));
+    let password_result =
+        crate::config::store_password(password).map_err(|e| format!("password store failed: {e}"));
+    combine_persist_errors([config_result, password_result])
+}
+
+fn combine_persist_errors(
+    results: impl IntoIterator<Item = Result<(), String>>,
+) -> Result<(), String> {
+    let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -613,6 +672,9 @@ fn finish_recording_job(job: RecordStopJob) -> RecordFinished {
 
 impl Drop for ComeBackPhoneApp {
     fn drop(&mut self) {
+        // Flush queued settings before applying the final recording state, so
+        // an older snapshot cannot overwrite it.
+        self.flush_pending_persist();
         // Finalize files but keep the "record on startup" preference so the
         // next launch resumes recording to a new file.
         self.finish_recording(false);
@@ -695,5 +757,23 @@ impl eframe::App for ComeBackPhoneApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         crate::ui::draw(self, ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combine_persist_errors;
+
+    #[test]
+    fn persist_errors_report_both_stores() {
+        let error = combine_persist_errors([
+            Err("config save failed: disk full".to_string()),
+            Err("password store failed: locked".to_string()),
+        ])
+        .unwrap_err();
+        assert!(error.contains("config save failed"));
+        assert!(error.contains("password store failed"));
+
+        assert_eq!(combine_persist_errors([Ok(()), Ok(())]), Ok(()));
     }
 }

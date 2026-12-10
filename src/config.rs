@@ -52,6 +52,9 @@ pub struct AppConfig {
     /// Automatically connect to the server on startup.
     #[serde(default = "default_true")]
     pub auto_connect: bool,
+    /// Whether the microphone was muted when the app was last closed.
+    #[serde(default)]
+    pub mute: bool,
     /// Microphone noise suppression (WebRTC NS, classic DSP).
     #[serde(default = "default_true")]
     pub noise_cancel: bool,
@@ -92,6 +95,7 @@ impl Default for AppConfig {
             audio_transport: AudioTransport::default(),
             ctrl_tcp_aead: true,
             auto_connect: true,
+            mute: false,
             noise_cancel: true,
             noise_strength: default_noise_strength(),
             echo_cancel: true,
@@ -220,16 +224,17 @@ pub fn store_password(password: &str) -> Result<(), keyring::Error> {
             }
             Ok(())
         }
-        Err(keyring::Error::NoEntry) => {
+        Err(e) if matches!(e, keyring::Error::NoEntry | keyring::Error::NoDefaultStore) => {
             // Fallback for environments without a running Secret Service daemon
             // (e.g. headless Linux). The file is user-readable-only (0600).
             // Other errors (locked/denied) must not silently downgrade to a
             // plaintext file.
             if let Some(p) = fallback_secret_path()
-                && write_fallback_file(&p, password) {
-                    return Ok(());
-                }
-            Err(keyring::Error::NoEntry)
+                && write_fallback_file(&p, password)
+            {
+                return Ok(());
+            }
+            Err(e)
         }
         Err(e) => Err(e),
     }
@@ -256,5 +261,26 @@ pub fn delete_password() {
     }
     if let Some(p) = fallback_secret_path() {
         let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_preference_roundtrips_and_is_optional() {
+        let config = AppConfig {
+            mute: true,
+            ..Default::default()
+        };
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert!(decoded.mute);
+
+        // Configs written before the field existed must keep the default.
+        let without_mute = encoded.replace("mute = true\n", "");
+        let decoded: AppConfig = toml::from_str(&without_mute).unwrap();
+        assert!(!decoded.mute);
     }
 }

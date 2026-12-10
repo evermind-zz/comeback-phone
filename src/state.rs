@@ -75,13 +75,14 @@ impl Drop for AppState {
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
         let password = crate::config::load_password().unwrap_or_default();
+        let mute = config.mute;
         Self {
             config,
             password,
             conn_status: ConnStatus::Disconnected,
             call_status: CallStatus::Ready,
             number_input: String::new(),
-            mute: Arc::new(AtomicBool::new(false)),
+            mute: Arc::new(AtomicBool::new(mute)),
             mic_level: 0.0,
             spk_level: 0.0,
             call_start: None,
@@ -272,6 +273,16 @@ mod tests {
         st.apply_event(&ControlEvent::CallStatus(CallStatus::OnHold));
         assert!(st.can_resume());
         assert_eq!(st.keypad_mode(), KeypadMode::Disabled);
+    }
+
+    #[test]
+    fn mute_state_restores_from_config() {
+        let config = crate::config::AppConfig {
+            mute: true,
+            ..Default::default()
+        };
+        let st = AppState::new(config);
+        assert!(st.mute.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
