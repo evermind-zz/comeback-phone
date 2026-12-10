@@ -4,6 +4,7 @@ use comeback_phone::config::{AppConfig, AudioTransport};
 use comeback_phone::control::{ControlCmd, ControlEvent};
 use comeback_phone::network;
 use comeback_phone::state::AppState;
+use comeback_phone::timefmt::LOG_TIMESTAMP_FORMAT;
 use clap::Parser;
 use crossbeam_channel::unbounded;
 use std::sync::Arc;
@@ -129,11 +130,13 @@ fn main() {
         return;
     }
 
-    if cli.debug {
-        tracing_subscriber::fmt().with_env_filter("debug").init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter("info").init();
-    }
+    let log_level = if cli.debug { "debug" } else { "info" };
+    tracing_subscriber::fmt()
+        .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+            LOG_TIMESTAMP_FORMAT.to_string(),
+        ))
+        .with_env_filter(log_level)
+        .init();
 
     let mut config = AppConfig::load();
     if let Some(p) = &cli.config

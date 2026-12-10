@@ -85,7 +85,9 @@ impl AppState {
     }
 
     pub fn log(&mut self, msg: impl Into<String>) {
-        self.logs.push(msg.into());
+        let msg = msg.into();
+        self.logs
+            .push(format!("[{}] {}", crate::timefmt::log_timestamp_now(), msg));
         if self.logs.len() > LOG_MAX_LINES {
             self.logs.drain(0..LOG_DRAIN_LINES);
         }
@@ -129,5 +131,20 @@ impl CallStatus {
             CallStatus::Ended => "Call ended".to_string(),
             CallStatus::Error(e) => format!("Error: {}", e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_prefixes_timestamp() {
+        let mut st = AppState::new(crate::config::AppConfig::default());
+        st.log("hello");
+        assert_eq!(st.logs.len(), 1);
+        let line = &st.logs[0];
+        assert!(line.starts_with('['), "missing timestamp: {line}");
+        assert!(line.ends_with("] hello"), "unexpected log line: {line}");
     }
 }

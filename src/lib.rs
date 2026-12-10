@@ -10,4 +10,5 @@ pub mod network;
 pub mod protocol;
 pub mod recorder;
 pub mod state;
+pub mod timefmt;
 pub mod ui;
