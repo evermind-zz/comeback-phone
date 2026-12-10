@@ -83,7 +83,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             server_host: "127.0.0.1".into(),
-            tcp_port: 4444,
+            tcp_port: crate::protocol::DEFAULT_CTRL_PORT,
             mic_device: None,
             spk_device: None,
             mic_volume: 1.0,

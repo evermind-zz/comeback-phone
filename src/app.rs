@@ -8,6 +8,8 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+const REPAINT_MS: u64 = 50;
+
 pub struct ComeBackPhoneApp {
     pub cmd_tx: Sender<ControlCmd>,
     pub event_rx: Receiver<ControlEvent>,
@@ -302,7 +304,7 @@ impl eframe::App for ComeBackPhoneApp {
             }
         }
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        ctx.request_repaint_after(std::time::Duration::from_millis(REPAINT_MS));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

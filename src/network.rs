@@ -28,6 +28,8 @@ use zeroize::{Zeroize, Zeroizing};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const AUTH_FAILURE_DELAY: Duration = Duration::from_secs(5);
 const RECONNECT_JITTER_MS: u64 = 200;
 const IDLE_POLL_MS: u64 = 50;
 const TCP_AUDIO_RETRY_MS: u64 = 500;
@@ -257,7 +259,7 @@ pub async fn run(
     state: Arc<tokio::sync::Mutex<AppState>>,
 ) {
     tracing::debug!("net: network::run started");
-    let mut retry_delay = Duration::from_secs(1);
+    let mut retry_delay = INITIAL_RETRY_DELAY;
     let mut should_run = true;
 
     // UDP socket (bound once) - use std socket for cloning, then convert to tokio
@@ -591,7 +593,7 @@ pub async fn run(
                     if !auth_ok {
                         let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::AuthFailed));
                         let _ = event_tx.send(ControlEvent::Log("authentication failed".into()));
-                        sleep(Duration::from_secs(5)).await;
+                        sleep(AUTH_FAILURE_DELAY).await;
                         break 'conn;
                     }
                         let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Connected));
@@ -867,7 +869,7 @@ pub async fn run(
                             }
                             sleep(Duration::from_millis(COMMAND_POLL_MS)).await;
                         }
-                        retry_delay = Duration::from_secs(1);
+                        retry_delay = INITIAL_RETRY_DELAY;
                 }
                 Err(e) => {
                     let _ = event_tx.send(ControlEvent::Log(format!("connect failed: {}", e)));
@@ -889,7 +891,7 @@ pub async fn run(
                 break 'conn;
             }
         }
-        retry_delay = Duration::from_secs(1);
+        retry_delay = INITIAL_RETRY_DELAY;
     }
 }
 

@@ -23,6 +23,12 @@ const QUEUE_CAPACITY: usize = 2048;
 const RECORDER_CHANNEL_CAPACITY: usize = 64;
 const RESAMPLER_SLACK: usize = 16;
 const MIC_FRAME_CHANNEL_CAPACITY: usize = 4;
+const PCM_SCALE: f32 = 32767.0;
+const PCM_CLIP: f32 = 32768.0;
+const MIX_DIVISOR: i32 = 2;
+const ANTI_ALIAS_CUTOFF_RATIO: f32 = 0.45;
+const BUTTERWORTH_Q1: f32 = 0.5412;
+const BUTTERWORTH_Q2: f32 = 1.3066;
 
 /// Which recording sink a sample block belongs to.
 #[derive(Clone, Copy)]
@@ -255,12 +261,12 @@ struct CallbackResampler {
 impl CallbackResampler {
     fn new(from_rate: u32, to_rate: u32) -> Self {
         let anti_alias = (from_rate > to_rate).then(|| {
-            let fc = 0.45 * to_rate as f32;
+            let fc = ANTI_ALIAS_CUTOFF_RATIO * to_rate as f32;
             let fs = from_rate as f32;
             // Butterworth 4th order: two sections with these Q values.
             [
-                Biquad::lowpass(fc, fs, 0.5412),
-                Biquad::lowpass(fc, fs, 1.3066),
+                Biquad::lowpass(fc, fs, BUTTERWORTH_Q1),
+                Biquad::lowpass(fc, fs, BUTTERWORTH_Q2),
             ]
         });
         Self {
@@ -494,7 +500,7 @@ impl MicPipeline {
             }
             let mut pcm = [0i16; FRAME_SAMPLES];
             for (i, s) in frame.iter().enumerate() {
-                let v = (s * 32767.0).clamp(-32768.0, 32767.0);
+                let v = (s * PCM_SCALE).clamp(-PCM_CLIP, PCM_SCALE);
                 pcm[i] = v as i16;
             }
             let mut spk_pcm = [0i16; FRAME_SAMPLES];
@@ -503,7 +509,7 @@ impl MicPipeline {
             }
             let mut mix = [0i16; FRAME_SAMPLES];
             for i in 0..FRAME_SAMPLES {
-                let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
+                let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / MIX_DIVISOR;
                 mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             }
             // Never block the callback: drop on a full queue.

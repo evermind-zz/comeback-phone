@@ -13,6 +13,9 @@ const WINDOW_WIDTH: f32 = 420.0;
 const WINDOW_HEIGHT: f32 = 740.0;
 const WINDOW_MIN_WIDTH: f32 = 360.0;
 const WINDOW_MIN_HEIGHT: f32 = 620.0;
+const HEADLESS_HANGUP_SETTLE_MS: u64 = 500;
+const HEADLESS_SHUTDOWN_SETTLE_MS: u64 = 300;
+const EVENT_POLL_MS: u64 = 50;
 
 #[derive(Parser)]
 #[command(name = "comeback-phone", version, about = "Native Rust dialer for Baresip")]
@@ -418,7 +421,7 @@ fn run_headless(
                 apply_event(&state, &ev);
                 handle_event(ev, &mut conn, &mut call, &mut dial_sent);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(EVENT_POLL_MS));
         }
     } else {
         let print_help = || {
@@ -578,9 +581,9 @@ fn run_headless(
 
     // Teardown: hang up, stop the link, then finalize recordings.
     let _ = cmd_tx.send(ControlCmd::Hangup);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::thread::sleep(std::time::Duration::from_millis(HEADLESS_HANGUP_SETTLE_MS));
     let _ = cmd_tx.send(ControlCmd::Shutdown);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(HEADLESS_SHUTDOWN_SETTLE_MS));
     drop(audio_handles);
     if let Some(rec) = &spk_recorder
         && let Some(bytes) = comeback_phone::recorder::finish_shared(rec) {
