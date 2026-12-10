@@ -1,14 +1,83 @@
 use crate::audio::{AudioControls, AudioHandles, AUDIO_BYTES_PER_SEC, AUDIO_RATE, FRAME_SAMPLES};
+use crate::audio_devices::DeviceInfo;
+use crate::config::{AppConfig, AudioTransport};
 use crate::control::{ControlCmd, ControlEvent};
 use crate::recorder::{self, SharedRecorder, WavRecorder};
 use crate::state::{AppState, CallStatus, ConnStatus};
 use crossbeam_channel::{Receiver, Sender};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 const REPAINT_MS: u64 = 50;
+const RESULT_CHANNEL_CAPACITY: usize = 1;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsDraft {
+    pub server_host: String,
+    pub tcp_port: u16,
+    pub password: String,
+    pub audio_transport: AudioTransport,
+    pub ctrl_tcp_aead: bool,
+    pub auto_connect: bool,
+    pub record_mix: bool,
+    pub stop_record_on_hangup: bool,
+    pub mic_device: Option<String>,
+    pub spk_device: Option<String>,
+}
+
+impl SettingsDraft {
+    pub fn from_state(st: &AppState) -> Self {
+        Self {
+            server_host: st.config.server_host.clone(),
+            tcp_port: st.config.tcp_port,
+            password: st.password.clone(),
+            audio_transport: st.config.audio_transport,
+            ctrl_tcp_aead: st.config.ctrl_tcp_aead,
+            auto_connect: st.config.auto_connect,
+            record_mix: st.config.record_mix,
+            stop_record_on_hangup: st.config.stop_record_on_hangup,
+            mic_device: st.config.mic_device.clone(),
+            spk_device: st.config.spk_device.clone(),
+        }
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        config.server_host = self.server_host.clone();
+        config.tcp_port = self.tcp_port;
+        config.audio_transport = self.audio_transport;
+        config.ctrl_tcp_aead = self.ctrl_tcp_aead;
+        config.auto_connect = self.auto_connect;
+        config.record_mix = self.record_mix;
+        config.stop_record_on_hangup = self.stop_record_on_hangup;
+        config.mic_device = self.mic_device.clone();
+        config.spk_device = self.spk_device.clone();
+    }
+}
+
+struct RecordStarted {
+    spk_rec: Option<SharedRecorder>,
+    mic_rec: Option<SharedRecorder>,
+    mix_rec: Option<SharedRecorder>,
+    label: String,
+    started_at: Instant,
+}
+
+struct RecordStopJob {
+    spk_rec: Option<SharedRecorder>,
+    mic_rec: Option<SharedRecorder>,
+    mix_rec: Option<SharedRecorder>,
+    clear_persisted: bool,
+}
+
+struct RecordFinished {
+    spk_bytes: u32,
+    mic_bytes: u32,
+    mix_bytes: u32,
+    clear_persisted: bool,
+}
 
 pub struct ComeBackPhoneApp {
     pub cmd_tx: Sender<ControlCmd>,
@@ -26,6 +95,24 @@ pub struct ComeBackPhoneApp {
     pub mic_rec: Option<SharedRecorder>,
     pub mix_rec: Option<SharedRecorder>,
     pub last_rec_dir: Option<String>,
+    pub settings_draft: Option<SettingsDraft>,
+    pub show_password: bool,
+    pub audio_section_open: bool,
+    pub cached_mics: Vec<DeviceInfo>,
+    pub cached_spks: Vec<DeviceInfo>,
+    device_tx: Sender<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
+    device_rx: Receiver<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
+    device_refresh_pending: bool,
+    audio_start_rx: Option<Receiver<Result<AudioHandles, String>>>,
+    audio_start_pending: bool,
+    pending_persist: Option<(AppConfig, String)>,
+    pending_record_action: Option<bool>,
+    record_start_rx: Option<Receiver<Result<RecordStarted, String>>>,
+    record_start_pending: bool,
+    record_stop_after_start: bool,
+    record_stop_rx: Option<Receiver<RecordFinished>>,
+    record_stop_pending: bool,
+    recording_started_at: Option<Instant>,
 }
 
 impl ComeBackPhoneApp {
@@ -55,6 +142,8 @@ impl ComeBackPhoneApp {
             .with_echo_cancel(echo_cancel)
             .with_agc(agc)
             .with_silence_gate(silence_gate);
+        let (device_tx, device_rx) = crossbeam_channel::bounded(RESULT_CHANNEL_CAPACITY);
+        spawn_device_refresh(device_tx.clone());
         Self {
             cmd_tx,
             event_rx,
@@ -71,120 +160,450 @@ impl ComeBackPhoneApp {
             mic_rec: None,
             mix_rec: None,
             last_rec_dir: None,
+            settings_draft: None,
+            show_password: false,
+            audio_section_open: false,
+            cached_mics: Vec::new(),
+            cached_spks: Vec::new(),
+            device_tx,
+            device_rx,
+            device_refresh_pending: true,
+            audio_start_rx: None,
+            audio_start_pending: false,
+            pending_persist: None,
+            pending_record_action: None,
+            record_start_rx: None,
+            record_start_pending: false,
+            record_stop_after_start: false,
+            record_stop_rx: None,
+            record_stop_pending: false,
+            recording_started_at: None,
+        }
+    }
+
+    pub fn request_device_refresh(&mut self) {
+        if self.device_refresh_pending {
+            return;
+        }
+        self.device_refresh_pending = true;
+        spawn_device_refresh(self.device_tx.clone());
+    }
+
+    pub fn device_refresh_pending(&self) -> bool {
+        self.device_refresh_pending
+    }
+
+    pub fn audio_start_pending(&self) -> bool {
+        self.audio_start_pending
+    }
+
+    pub fn record_start_pending(&self) -> bool {
+        self.record_start_pending
+    }
+
+    pub fn record_stop_pending(&self) -> bool {
+        self.record_stop_pending
+    }
+
+    pub fn recording_elapsed(&self) -> Option<std::time::Duration> {
+        self.recording_started_at.map(|started| started.elapsed())
+    }
+
+    pub fn request_persist(&mut self, config: AppConfig, password: String) {
+        self.pending_persist = Some((config, password));
+    }
+
+    fn process_pending_persist(&mut self) {
+        let Some((config, password)) = self.pending_persist.take() else {
+            return;
+        };
+        let state = self.state.clone();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::config::store_password(&password)
+                    .map_err(|e| format!("password store failed: {e}"))?;
+                config
+                    .save()
+                    .map_err(|e| format!("config save failed: {e}"))?;
+                Ok::<(), String>(())
+            })
+            .await;
+            let message = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(e) => Some(format!("settings save task failed: {e}")),
+            };
+            if let Some(message) = message {
+                let mut st = state.lock().await;
+                st.log(message);
+            }
+        });
+    }
+
+    pub fn request_record_toggle(&mut self) {
+        if self.record_start_pending {
+            self.record_stop_after_start = true;
+            self.pending_record_action = Some(false);
+            return;
+        }
+        if self.record_stop_pending {
+            return;
+        }
+        self.pending_record_action = Some(!self.recording);
+    }
+
+    fn process_record_action(&mut self) {
+        let Some(start) = self.pending_record_action.take() else {
+            return;
+        };
+        if start {
+            self.request_start_recording();
+        } else {
+            self.request_stop_recording(true);
         }
     }
 
     pub fn start_recording(&mut self) {
-        if self.recording {
+        self.request_start_recording();
+    }
+
+    pub fn request_start_recording(&mut self) {
+        if self.recording || self.record_start_pending || self.record_stop_pending {
             return;
         }
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-        let mut st = self.rt.block_on(self.state.lock());
-        let record_mix = st.config.record_mix;
-        st.config.record_enabled = true;
-        let _ = st.config.save();
-
-        if record_mix {
-            let mix_path = base.join(format!("rec-{}-mix.wav", ts));
-            match WavRecorder::create(&mix_path, AUDIO_RATE, 1) {
-                Ok(mr) => {
-                    let m_shared = recorder::shared(mr);
-                    if let Ok(mut g) = self.audio_controls.mix_recorder.lock() {
-                        *g = Some(m_shared.clone());
-                    }
-                    self.mix_rec = Some(m_shared);
-                    self.recording = true;
-                    self.last_rec_dir = Some(
-                        mix_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                    );
-                    st.log(format!("recording started (mix): {}", mix_path.display()));
-                }
-                Err(e) => {
-                    st.log(format!("recording failed: {}", e));
-                }
-            }
-            return;
-        }
-
-        let spk_path = base.join(format!("rec-{}-spk.wav", ts));
-        let mic_path = base.join(format!("rec-{}-mic.wav", ts));
-
-        match (
-            WavRecorder::create(&spk_path, AUDIO_RATE, 1),
-            WavRecorder::create(&mic_path, AUDIO_RATE, 1),
-        ) {
-            (Ok(sr), Ok(mr)) => {
-                let s_shared = recorder::shared(sr);
-                let m_shared = recorder::shared(mr);
-                if let Ok(mut g) = self.audio_controls.spk_recorder.lock() {
-                    *g = Some(s_shared.clone());
-                }
-                if let Ok(mut g) = self.audio_controls.mic_recorder.lock() {
-                    *g = Some(m_shared.clone());
-                }
-                self.spk_rec = Some(s_shared);
-                self.mic_rec = Some(m_shared);
-                self.recording = true;
-                self.last_rec_dir = Some(format!(
-                    "{} & {}",
-                    spk_path.file_name().unwrap_or_default().to_string_lossy(),
-                    mic_path.file_name().unwrap_or_default().to_string_lossy()
-                ));
-                st.log(format!(
-                    "recording started: {} / {}",
-                    spk_path.display(),
-                    mic_path.display()
-                ));
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                st.log(format!("recording failed: {}", e));
-            }
-        }
+        let record_mix = {
+            let st = self.rt.block_on(self.state.lock());
+            st.config.record_mix
+        };
+        let (tx, rx) = crossbeam_channel::bounded(RESULT_CHANNEL_CAPACITY);
+        self.record_start_rx = Some(rx);
+        self.record_start_pending = true;
+        let controls = self.audio_controls.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(create_recording(&controls, record_mix));
+        });
     }
 
     pub fn stop_recording(&mut self) {
-        self.finish_recording(true);
+        self.request_stop_recording(true);
     }
 
-    /// Finalize WAV files. `clear_persisted` controls whether the
-    /// "record on startup" preference is turned off (true for an explicit user
-    /// stop, false when merely shutting down so it is restored next launch).
+    pub fn request_stop_recording(&mut self, clear_persisted: bool) {
+        if self.record_start_pending {
+            self.record_stop_after_start = true;
+            return;
+        }
+        if !self.recording || self.record_stop_pending {
+            return;
+        }
+        clear_recorder_slots(&self.audio_controls);
+        let job = RecordStopJob {
+            spk_rec: self.spk_rec.take(),
+            mic_rec: self.mic_rec.take(),
+            mix_rec: self.mix_rec.take(),
+            clear_persisted,
+        };
+        self.recording = false;
+        self.recording_started_at = None;
+        self.record_stop_pending = true;
+        let (tx, rx) = crossbeam_channel::bounded(RESULT_CHANNEL_CAPACITY);
+        self.record_stop_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(finish_recording_job(job));
+        });
+    }
+
+    fn process_record_results(&mut self) {
+        if let Some(rx) = &self.record_start_rx {
+            match rx.try_recv() {
+                Ok(Ok(started)) => {
+                    self.record_start_pending = false;
+                    self.record_start_rx = None;
+                    self.spk_rec = started.spk_rec;
+                    self.mic_rec = started.mic_rec;
+                    self.mix_rec = started.mix_rec;
+                    self.last_rec_dir = Some(started.label.clone());
+                    self.recording = true;
+                    self.recording_started_at = Some(started.started_at);
+                    let persist = {
+                        let mut st = self.rt.block_on(self.state.lock());
+                        st.config.record_enabled = true;
+                        st.log(format!("recording started: {}", started.label));
+                        Some((st.config.clone(), st.password.clone()))
+                    };
+                    if let Some((config, password)) = persist {
+                        self.request_persist(config, password);
+                    }
+                    if self.record_stop_after_start {
+                        self.record_stop_after_start = false;
+                        self.request_stop_recording(true);
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.record_start_pending = false;
+                    self.record_start_rx = None;
+                    self.record_stop_after_start = false;
+                    let mut st = self.rt.block_on(self.state.lock());
+                    st.config.record_enabled = false;
+                    st.log(format!("recording failed: {e}"));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.record_start_pending = false;
+                    self.record_start_rx = None;
+                    self.record_stop_after_start = false;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.record_stop_rx {
+            match rx.try_recv() {
+                Ok(finished) => {
+                    self.record_stop_pending = false;
+                    self.record_stop_rx = None;
+                    let persist = {
+                        let mut st = self.rt.block_on(self.state.lock());
+                        if finished.clear_persisted {
+                            st.config.record_enabled = false;
+                        }
+                        if finished.mix_bytes > 0 {
+                            st.log(format!(
+                                "recording stopped (mix {:.1}s)",
+                                finished.mix_bytes as f64 / AUDIO_BYTES_PER_SEC
+                            ));
+                        } else {
+                            st.log(format!(
+                                "recording stopped (spk {:.1}s, mic {:.1}s)",
+                                finished.spk_bytes as f64 / AUDIO_BYTES_PER_SEC,
+                                finished.mic_bytes as f64 / AUDIO_BYTES_PER_SEC
+                            ));
+                        }
+                        finished
+                            .clear_persisted
+                            .then(|| (st.config.clone(), st.password.clone()))
+                    };
+                    if let Some((config, password)) = persist {
+                        self.request_persist(config, password);
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.record_stop_pending = false;
+                    self.record_stop_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn request_audio_start(&mut self) {
+        if self.audio_handles.is_some() || self.audio_start_pending {
+            return;
+        }
+        let Some(spk_rx) = self.spk_rx.take() else {
+            return;
+        };
+        let (mic_name, spk_name) = {
+            let st = self.rt.block_on(self.state.lock());
+            (st.config.mic_device.clone(), st.config.spk_device.clone())
+        };
+        let (tx, rx) = crossbeam_channel::bounded(RESULT_CHANNEL_CAPACITY);
+        self.audio_start_rx = Some(rx);
+        self.audio_start_pending = true;
+        let mic_tx = self.mic_tx.clone();
+        let controls = self.audio_controls.clone();
+        std::thread::spawn(move || {
+            let result = crate::audio::start(
+                mic_name.as_deref(),
+                spk_name.as_deref(),
+                mic_tx,
+                spk_rx,
+                controls,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn process_audio_start_result(&mut self) {
+        let Some(rx) = &self.audio_start_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(handles)) => {
+                self.audio_start_pending = false;
+                self.audio_start_rx = None;
+                self.settings_draft = None;
+                let mic_name = handles.mic_name.clone();
+                let spk_name = handles.spk_name.clone();
+                let (mic_rate, spk_rate) = (handles.mic_rate, handles.spk_rate);
+                {
+                    let mut st = self.rt.block_on(self.state.lock());
+                    st.config.mic_device = Some(mic_name.clone());
+                    st.config.spk_device = Some(spk_name.clone());
+                    st.audio_running = true;
+                    st.log(format!(
+                        "audio started: mic={} ({}Hz), spk={} ({}Hz)",
+                        mic_name, mic_rate, spk_name, spk_rate
+                    ));
+                }
+                self.audio_handles = Some(handles);
+            }
+            Ok(Err(e)) => {
+                self.audio_start_pending = false;
+                self.audio_start_rx = None;
+                let mut st = self.rt.block_on(self.state.lock());
+                st.log(format!("audio start failed: {e}"));
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.audio_start_pending = false;
+                self.audio_start_rx = None;
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn process_device_result(&mut self) {
+        match self.device_rx.try_recv() {
+            Ok((mics, spks)) => {
+                self.cached_mics = mics;
+                self.cached_spks = spks;
+                self.device_refresh_pending = false;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.device_refresh_pending = false;
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Finalize WAV files synchronously. Used only from Drop, where the
+    /// application is already shutting down.
     fn finish_recording(&mut self, clear_persisted: bool) {
+        if self.record_start_pending || self.record_stop_pending {
+            // Background start/stop owns the recorder state; do not race it.
+            if self.recording {
+                clear_recorder_slots(&self.audio_controls);
+                self.recording = false;
+                self.recording_started_at = None;
+            }
+            return;
+        }
         if !self.recording {
             return;
         }
-        if let Ok(mut g) = self.audio_controls.spk_recorder.lock() {
-            *g = None;
+        self.request_stop_recording(clear_persisted);
+        // Drop happens after the GUI loop, so wait for the worker result here
+        // rather than losing the finalized files.
+        if let Some(rx) = self.record_stop_rx.take() {
+            if let Ok(finished) = rx.recv() {
+                let mut st = self.rt.block_on(self.state.lock());
+                if finished.clear_persisted {
+                    st.config.record_enabled = false;
+                    let _ = st.config.save();
+                }
+                if finished.mix_bytes > 0 {
+                    st.log(format!(
+                        "recording stopped (mix {:.1}s)",
+                        finished.mix_bytes as f64 / AUDIO_BYTES_PER_SEC
+                    ));
+                } else {
+                    st.log(format!(
+                        "recording stopped (spk {:.1}s, mic {:.1}s)",
+                        finished.spk_bytes as f64 / AUDIO_BYTES_PER_SEC,
+                        finished.mic_bytes as f64 / AUDIO_BYTES_PER_SEC
+                    ));
+                }
+            }
+            self.record_stop_pending = false;
         }
-        if let Ok(mut g) = self.audio_controls.mic_recorder.lock() {
-            *g = None;
+    }
+}
+
+fn spawn_device_refresh(tx: Sender<(Vec<DeviceInfo>, Vec<DeviceInfo>)>) {
+    std::thread::spawn(move || {
+        let _ = tx.send((
+            crate::audio_devices::input_devices(),
+            crate::audio_devices::output_devices(),
+        ));
+    });
+}
+
+fn clear_recorder_slots(controls: &AudioControls) {
+    if let Ok(mut g) = controls.spk_recorder.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = controls.mic_recorder.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = controls.mix_recorder.lock() {
+        *g = None;
+    }
+}
+
+fn install_recorder(
+    slot: &Mutex<Option<SharedRecorder>>,
+    shared: &SharedRecorder,
+) {
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(shared.clone());
+    }
+}
+
+fn create_recording(
+    controls: &AudioControls,
+    record_mix: bool,
+) -> Result<RecordStarted, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let started_at = Instant::now();
+
+    if record_mix {
+        let path = base.join(format!("rec-{ts}-mix.wav"));
+        let rec = WavRecorder::create(&path, AUDIO_RATE, 1)
+            .map_err(|e| e.to_string())?;
+        let shared = recorder::shared(rec);
+        install_recorder(&controls.mix_recorder, &shared);
+        return Ok(RecordStarted {
+            spk_rec: None,
+            mic_rec: None,
+            mix_rec: Some(shared),
+            label: path.display().to_string(),
+            started_at,
+        });
+    }
+
+    let spk_path = base.join(format!("rec-{ts}-spk.wav"));
+    let mic_path = base.join(format!("rec-{ts}-mic.wav"));
+    let spk_rec = match WavRecorder::create(&spk_path, AUDIO_RATE, 1) {
+        Ok(r) => recorder::shared(r),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mic_rec = match WavRecorder::create(&mic_path, AUDIO_RATE, 1) {
+        Ok(r) => recorder::shared(r),
+        Err(e) => {
+            let _ = recorder::finish_shared(&spk_rec);
+            return Err(e.to_string());
         }
-        if let Ok(mut g) = self.audio_controls.mix_recorder.lock() {
-            *g = None;
-        }
-        let sb = self.spk_rec.take().and_then(|r| recorder::finish_shared(&r));
-        let mb = self.mic_rec.take().and_then(|r| recorder::finish_shared(&r));
-        let xb = self.mix_rec.take().and_then(|r| recorder::finish_shared(&r));
-        self.recording = false;
-        let mut st = self.rt.block_on(self.state.lock());
-        if clear_persisted {
-            st.config.record_enabled = false;
-            let _ = st.config.save();
-        }
-        if let Some(bytes) = xb {
-            st.log(format!("recording stopped (mix {:.1}s)", bytes as f64 / AUDIO_BYTES_PER_SEC));
-        } else {
-            st.log(format!(
-                "recording stopped (spk {:.1}s, mic {:.1}s)",
-                sb.unwrap_or(0) as f64 / AUDIO_BYTES_PER_SEC,
-                mb.unwrap_or(0) as f64 / AUDIO_BYTES_PER_SEC
-            ));
-        }
+    };
+    install_recorder(&controls.spk_recorder, &spk_rec);
+    install_recorder(&controls.mic_recorder, &mic_rec);
+    Ok(RecordStarted {
+        spk_rec: Some(spk_rec),
+        mic_rec: Some(mic_rec),
+        mix_rec: None,
+        label: format!("{} / {}", spk_path.display(), mic_path.display()),
+        started_at,
+    })
+}
+
+fn finish_recording_job(job: RecordStopJob) -> RecordFinished {
+    RecordFinished {
+        spk_bytes: job.spk_rec.as_ref().and_then(recorder::finish_shared).unwrap_or(0),
+        mic_bytes: job.mic_rec.as_ref().and_then(recorder::finish_shared).unwrap_or(0),
+        mix_bytes: job.mix_rec.as_ref().and_then(recorder::finish_shared).unwrap_or(0),
+        clear_persisted: job.clear_persisted,
     }
 }
 
@@ -199,78 +618,43 @@ impl Drop for ComeBackPhoneApp {
 
 impl eframe::App for ComeBackPhoneApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // drain events
-        let mut stop_rec_now = false;
-        while let Ok(ev) = self.event_rx.try_recv() {
-            let mut st = self.rt.block_on(self.state.lock());
-            match ev {
-                ControlEvent::ConnStatus(s) => st.conn_status = s,
-                ControlEvent::CallStatus(s) => {
-                    if matches!(s, CallStatus::Connected) {
-                        st.call_start = Some(std::time::Instant::now());
-                    }
-                    if matches!(s, CallStatus::Ended | CallStatus::Ready) {
-                        st.call_start = None;
-                    }
-                    if matches!(s, CallStatus::Ended) && st.config.stop_record_on_hangup && self.recording {
-                        stop_rec_now = true;
-                    }
-                    st.call_status = s;
-                }
-                ControlEvent::Incoming(c) => {
-                    st.incoming_caller = Some(c);
-                }
-                ControlEvent::Session(sess) => {
-                    st.session = Some(sess);
-                }
-                ControlEvent::Log(m) => st.log(m),
-                ControlEvent::Levels(m, s) => {
-                    st.mic_level = m;
-                    st.spk_level = s;
-                }
-            }
-        }
-        if stop_rec_now {
-            self.stop_recording();
-        }
+        // Drain background results without waiting on worker threads.
+        self.process_device_result();
+        self.process_audio_start_result();
+        self.process_record_results();
+        self.process_record_action();
 
-        // Update live audio levels from AudioControls
+        // Apply queued network/UI events under one short lock. No device,
+        // file, audio-stream, or keyring work happens in this section.
+        let mut stop_recording = false;
         {
             let mut st = self.rt.block_on(self.state.lock());
+            while let Ok(ev) = self.event_rx.try_recv() {
+                if matches!(ev, ControlEvent::CallStatus(CallStatus::Ended))
+                    && st.config.stop_record_on_hangup
+                    && self.recording
+                {
+                    stop_recording = true;
+                }
+                st.apply_event(&ev);
+            }
             st.mic_level = self.audio_controls.mic_level();
             st.spk_level = self.audio_controls.spk_level();
         }
+        if stop_recording {
+            self.pending_record_action = Some(false);
+            self.process_record_action();
+        }
 
-        // Start audio lazily when connected and KEEP AudioHandles alive!
-        if self.audio_handles.is_none() {
-            let mut st = self.rt.block_on(self.state.lock());
-            if st.conn_status == ConnStatus::Connected {
-                let mic_name = st.config.mic_device.clone();
-                let spk_name = st.config.spk_device.clone();
-                let mic_tx = self.mic_tx.clone();
-                if let Some(spk_rx) = self.spk_rx.take() {
-                    match crate::audio::start(
-                        mic_name.as_deref(),
-                        spk_name.as_deref(),
-                        mic_tx,
-                        spk_rx,
-                        self.audio_controls.clone(),
-                    ) {
-                        Ok(handles) => {
-                            st.config.mic_device = Some(handles.mic_name.clone());
-                            st.config.spk_device = Some(handles.spk_name.clone());
-                            st.log(format!(
-                                "audio started: mic={} ({}Hz), spk={} ({}Hz)",
-                                handles.mic_name, handles.mic_rate, handles.spk_name, handles.spk_rate
-                            ));
-                            st.audio_running = true;
-                            self.audio_handles = Some(handles);
-                        }
-                        Err(e) => {
-                            st.log(format!("audio start failed: {}", e));
-                        }
-                    }
-                }
+        // Start audio on a worker thread once connected. The UI thread only
+        // decides that a start is needed and later consumes the result.
+        if self.audio_handles.is_none() && !self.audio_start_pending {
+            let connected = {
+                let st = self.rt.block_on(self.state.lock());
+                st.conn_status == ConnStatus::Connected
+            };
+            if connected {
+                self.request_audio_start();
             }
         }
 
@@ -283,11 +667,8 @@ impl eframe::App for ComeBackPhoneApp {
             if !should_record {
                 self.auto_record_attempted = true;
             } else if self.audio_handles.is_some() {
-                // Wait until the audio streams are up, then start a fresh file.
                 self.auto_record_attempted = true;
-                if !self.recording {
-                    self.start_recording();
-                }
+                self.request_start_recording();
             }
         }
 
@@ -304,6 +685,7 @@ impl eframe::App for ComeBackPhoneApp {
             }
         }
 
+        self.process_pending_persist();
         ctx.request_repaint_after(std::time::Duration::from_millis(REPAINT_MS));
     }
 
