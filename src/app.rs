@@ -79,7 +79,7 @@ impl ComeBackPhoneApp {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs();
+            .as_millis();
         let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         let mut st = self.rt.block_on(self.state.lock());

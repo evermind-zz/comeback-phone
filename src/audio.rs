@@ -20,9 +20,9 @@ pub const AUDIO_BYTES_PER_SEC: f64 = (AUDIO_RATE as f64) * 2.0;
 /// ~200 ms of playback buffering.
 const PLAYBACK_MAX_SAMPLES: usize = (AUDIO_RATE as usize) / 5;
 const QUEUE_CAPACITY: usize = 2048;
-const RECORDER_CHANNEL_CAPACITY: usize = 256;
+const RECORDER_CHANNEL_CAPACITY: usize = 64;
 const RESAMPLER_SLACK: usize = 16;
-const MIC_FRAME_CHANNEL_CAPACITY: usize = 100;
+const MIC_FRAME_CHANNEL_CAPACITY: usize = 4;
 
 /// Which recording sink a sample block belongs to.
 #[derive(Clone, Copy)]

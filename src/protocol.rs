@@ -23,9 +23,9 @@ pub const DEFAULT_CTRL_PORT: u16 = 4444;
 pub const DEFAULT_AUDIO_PORT: u16 = 5000;
 
 /// Capacity of the audio frame channels between the audio and network tasks.
-pub const MIC_CHANNEL_CAPACITY: usize = 64;
+pub const MIC_CHANNEL_CAPACITY: usize = 8;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct CtrlMessage {
     #[serde(default)]
     pub command: String,
@@ -73,6 +73,25 @@ pub struct CtrlMessage {
     pub kx_pub: Option<String>,
     #[serde(default)]
     pub kx_tag: Option<String>,
+}
+
+impl std::fmt::Debug for CtrlMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtrlMessage")
+            .field("command", &self.command)
+            .field("event", &self.event)
+            .field("type", &self.event_type)
+            .field("ok", &self.ok)
+            .field(
+                "session_key_tx",
+                &self.session_key_tx.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "session_key_rx",
+                &self.session_key_rx.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl CtrlMessage {

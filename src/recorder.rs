@@ -45,6 +45,7 @@ pub struct WavRecorder {
     data_bytes: u32,
     sample_rate: u32,
     channels: u16,
+    error_reported: bool,
 }
 
 impl WavRecorder {
@@ -70,6 +71,7 @@ impl WavRecorder {
             data_bytes: 0,
             sample_rate,
             channels,
+            error_reported: false,
         })
     }
 
@@ -79,7 +81,13 @@ impl WavRecorder {
         for s in samples {
             buf.extend_from_slice(&s.to_le_bytes());
         }
-        self.w.write_all(&buf)?;
+        if let Err(e) = self.w.write_all(&buf) {
+            if !self.error_reported {
+                tracing::error!("recorder: write failed: {}", e);
+                self.error_reported = true;
+            }
+            return Err(e);
+        }
         self.data_bytes = self.data_bytes.saturating_add(buf.len() as u32);
         Ok(())
     }

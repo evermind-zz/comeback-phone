@@ -50,13 +50,23 @@ pub const KX_SERVER_CONTEXT: &[u8] = b"kx-server";
 pub const KX_PUB_LEN: usize = 32;
 pub const KX_TAG_LEN: usize = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionKeys {
     pub session_id: [u8; SESSION_ID_LEN],
     /// Client -> server key.
     pub tx_key: [u8; KEY_LEN],
     /// Server -> client key.
     pub rx_key: [u8; KEY_LEN],
+}
+
+impl std::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKeys")
+            .field("session_id", &self.session_id)
+            .field("tx_key", &"<redacted>")
+            .field("rx_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Drop for SessionKeys {
@@ -128,7 +138,7 @@ pub fn derive_all_keys(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DerivedKeys {
     pub ctrl_c2s: [u8; KEY_LEN],
     pub ctrl_s2c: [u8; KEY_LEN],

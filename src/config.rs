@@ -111,11 +111,16 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        if let Some(p) = Self::config_path()
-            && let Ok(s) = std::fs::read_to_string(&p)
-                && let Ok(c) = toml::from_str(&s) {
-                    return c;
-                }
+        if let Some(p) = Self::config_path() {
+            match std::fs::read_to_string(&p) {
+                Ok(s) => match toml::from_str(&s) {
+                    Ok(c) => return c,
+                    Err(e) => tracing::warn!("config: parse {}: {}", p.display(), e),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("config: read {}: {}", p.display(), e),
+            }
+        }
         Self::default()
     }
 
@@ -124,7 +129,8 @@ impl AppConfig {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let s = toml::to_string_pretty(self).unwrap_or_default();
+            let s = toml::to_string_pretty(self)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             std::fs::write(&p, s)?;
         }
         Ok(())
