@@ -20,6 +20,8 @@ pub mod cmd {
 
 /// Default ports. Control is TCP, audio is UDP and TCP on the same number.
 pub const DEFAULT_CTRL_PORT: u16 = 4444;
+pub const TCP_PORT_MIN: u16 = 1;
+pub const TCP_PORT_MAX: u16 = 65535;
 pub const DEFAULT_AUDIO_PORT: u16 = 5000;
 
 /// Capacity of the audio frame channels between the audio and network tasks.

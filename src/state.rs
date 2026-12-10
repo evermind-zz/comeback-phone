@@ -1,6 +1,7 @@
 //! Shared application state.
 
 use crate::config::{AppConfig, AudioTransport};
+use crate::control::ControlEvent;
 use crate::crypto::SessionKeys;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -40,6 +41,13 @@ pub struct SessionInfo {
     /// Effective audio transport for this session (TCP only if both
     /// the config requests it and the server advertised a TCP port).
     pub transport: AudioTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeypadMode {
+    Dial,
+    Dtmf,
+    Disabled,
 }
 
 pub struct AppState {
@@ -93,6 +101,106 @@ impl AppState {
         }
     }
 
+    /// Apply a network/UI event to the shared state.
+    ///
+    /// This is the single event-application path used by both the GUI and
+    /// headless front ends.
+    pub fn apply_event(&mut self, ev: &ControlEvent) {
+        match ev {
+            ControlEvent::ConnStatus(status) => self.conn_status = *status,
+            ControlEvent::CallStatus(status) => {
+                if matches!(status, CallStatus::Connected) {
+                    self.call_start = Some(Instant::now());
+                }
+                if matches!(status, CallStatus::Ended | CallStatus::Ready) {
+                    self.call_start = None;
+                }
+                self.call_status = status.clone();
+            }
+            ControlEvent::Incoming(caller) => {
+                self.incoming_caller = Some(caller.clone());
+            }
+            ControlEvent::Session(session) => {
+                self.session = Some(session.clone());
+            }
+            ControlEvent::Log(message) => self.log(message.clone()),
+            ControlEvent::Levels(mic, spk) => {
+                self.mic_level = *mic;
+                self.spk_level = *spk;
+            }
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.conn_status == ConnStatus::Connected
+    }
+
+    pub fn is_incoming_call(&self) -> bool {
+        matches!(self.call_status, CallStatus::Incoming(_))
+    }
+
+    pub fn is_talking(&self) -> bool {
+        matches!(self.call_status, CallStatus::Connected)
+    }
+
+    pub fn is_on_hold(&self) -> bool {
+        matches!(self.call_status, CallStatus::OnHold)
+    }
+
+    pub fn effective_audio_transport(&self) -> AudioTransport {
+        self.session
+            .as_ref()
+            .map(|session| session.transport)
+            .unwrap_or(self.config.audio_transport)
+    }
+
+    pub fn call_duration_secs(&self) -> Option<u64> {
+        self.call_start
+            .filter(|_| self.in_call())
+            .map(|started| started.elapsed().as_secs())
+    }
+
+    pub fn keypad_mode(&self) -> KeypadMode {
+        match self.call_status {
+            CallStatus::Connected if self.is_connected() => KeypadMode::Dtmf,
+            CallStatus::Ready | CallStatus::Ended | CallStatus::Error(_) => {
+                if self.conn_status == ConnStatus::Connecting {
+                    KeypadMode::Disabled
+                } else {
+                    KeypadMode::Dial
+                }
+            }
+            _ => KeypadMode::Disabled,
+        }
+    }
+
+    pub fn can_dial(&self, number: &str) -> bool {
+        self.is_connected()
+            && !self.in_call()
+            && self.keypad_mode() == KeypadMode::Dial
+            && !number.trim().is_empty()
+    }
+
+    pub fn can_hangup(&self) -> bool {
+        self.is_connected() && self.in_call()
+    }
+
+    pub fn can_answer(&self) -> bool {
+        self.is_connected() && self.is_incoming_call()
+    }
+
+    pub fn can_hold(&self) -> bool {
+        self.is_connected() && self.is_talking()
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.is_connected() && self.is_on_hold()
+    }
+
+    pub fn can_dtmf(&self) -> bool {
+        self.keypad_mode() == KeypadMode::Dtmf
+    }
+
     /// True while a call is active (dialing, ringing, talking or held).
     pub fn in_call(&self) -> bool {
         !matches!(
@@ -137,6 +245,34 @@ impl CallStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_predicates_follow_call_state() {
+        let mut st = AppState::new(crate::config::AppConfig::default());
+        assert!(!st.can_dial("**601"));
+
+        st.conn_status = ConnStatus::Connected;
+        st.call_status = CallStatus::Ready;
+        assert_eq!(st.keypad_mode(), KeypadMode::Dial);
+        assert!(st.can_dial("**601"));
+        assert!(!st.can_dial("  "));
+
+        st.apply_event(&ControlEvent::CallStatus(CallStatus::Incoming(
+            "**612".to_string(),
+        )));
+        assert!(st.can_answer());
+        assert_eq!(st.keypad_mode(), KeypadMode::Disabled);
+        assert!(!st.can_dial("**601"));
+
+        st.apply_event(&ControlEvent::CallStatus(CallStatus::Connected));
+        assert_eq!(st.keypad_mode(), KeypadMode::Dtmf);
+        assert!(st.can_hold());
+        assert!(!st.can_resume());
+
+        st.apply_event(&ControlEvent::CallStatus(CallStatus::OnHold));
+        assert!(st.can_resume());
+        assert_eq!(st.keypad_mode(), KeypadMode::Disabled);
+    }
 
     #[test]
     fn log_prefixes_timestamp() {

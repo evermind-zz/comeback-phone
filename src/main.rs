@@ -247,6 +247,32 @@ fn make_recorder(
     Ok(Some(shared))
 }
 
+fn print_status_snapshot(state: &Arc<tokio::sync::Mutex<AppState>>) {
+    let st = state.blocking_lock();
+    if st.is_connected() {
+        println!("STATUS: {} · {}", st.conn_status.label(), st.call_status.label());
+    } else {
+        println!("STATUS: {}", st.conn_status.label());
+    }
+}
+
+fn maybe_auto_dial(
+    state: &Arc<tokio::sync::Mutex<AppState>>,
+    cmd_tx: &crossbeam_channel::Sender<ControlCmd>,
+    number: &str,
+    dial_sent: &mut bool,
+) {
+    if *dial_sent {
+        return;
+    }
+    let can_dial = state.blocking_lock().can_dial(number);
+    if can_dial {
+        println!("STATUS: auto-dialing {number}");
+        let _ = cmd_tx.send(ControlCmd::Dial(number.to_string()));
+        *dial_sent = true;
+    }
+}
+
 fn run_headless(
     config: AppConfig,
     auto_dial: Option<String>,
@@ -255,7 +281,6 @@ fn run_headless(
     record_mix: Option<String>,
     run_secs: Option<u64>,
 ) {
-    use comeback_phone::state::{CallStatus, ConnStatus};
 
     let mut state_inner = AppState::new(config.clone());
     if let Ok(pw) = std::env::var("BARESIP_PASSWORD") {
@@ -352,68 +377,24 @@ fn run_headless(
         println!("auto-connect disabled; type 'connect'");
     }
 
-    let mut conn = ConnStatus::Disconnected;
-    let mut call = CallStatus::Ready;
     let mut dial_sent = false;
-
-    let print_status = |conn: &ConnStatus, call: &CallStatus| {
-        let line = if *conn == ConnStatus::Connected {
-            format!("{} · {}", conn.label(), call.label())
-        } else {
-            conn.label().to_string()
-        };
-        println!("STATUS: {}", line);
-    };
 
     // Keep the shared state in sync with events. The network task gates mic
     // streaming on AppState::in_call(), so headless mode must update it too.
     let apply_event = |state: &Arc<tokio::sync::Mutex<AppState>>, ev: &ControlEvent| {
-        let mut st = state.blocking_lock();
-        match ev {
-            ControlEvent::ConnStatus(s) => st.conn_status = *s,
-            ControlEvent::CallStatus(cs) => {
-                if matches!(cs, CallStatus::Connected) {
-                    st.call_start = Some(std::time::Instant::now());
-                }
-                if matches!(cs, CallStatus::Ended | CallStatus::Ready) {
-                    st.call_start = None;
-                }
-                st.call_status = cs.clone();
-            }
-            ControlEvent::Incoming(c) => st.incoming_caller = Some(c.clone()),
-            ControlEvent::Session(s) => st.session = Some(s.clone()),
-            ControlEvent::Log(m) => st.log(m.clone()),
-            ControlEvent::Levels(m, s) => {
-                st.mic_level = *m;
-                st.spk_level = *s;
-            }
-        }
+        state.blocking_lock().apply_event(ev);
     };
 
-    let handle_event = |ev: ControlEvent,
-                        conn: &mut ConnStatus,
-                        call: &mut CallStatus,
-                        dial_sent: &mut bool| {
-        match &ev {
-            ControlEvent::ConnStatus(s) => *conn = *s,
-            ControlEvent::CallStatus(cs) => *call = cs.clone(),
-            ControlEvent::Log(m) => println!("  log: {}", m),
+    let handle_event = |ev: &ControlEvent| {
+        match ev {
+            ControlEvent::Log(message) => println!("  log: {message}"),
             ControlEvent::Session(_) => println!("  [audio session negotiated]"),
-            ControlEvent::Incoming(c) => println!("  [incoming from {}]", c),
-            ControlEvent::Levels(_, _) => return,
-        }
-        match &ev {
+            ControlEvent::Incoming(caller) => println!("  [incoming from {caller}]"),
+            ControlEvent::Levels(_, _) => {}
             ControlEvent::ConnStatus(_) | ControlEvent::CallStatus(_) => {
-                print_status(conn, call)
+                print_status_snapshot(&state);
             }
-            _ => {}
         }
-        if *conn == ConnStatus::Connected && !*dial_sent
-            && let Some(num) = &auto_dial {
-                println!("STATUS: auto-dialing {}", num);
-                let _ = cmd_tx.send(ControlCmd::Dial(num.clone()));
-                *dial_sent = true;
-            }
     };
 
     if let Some(secs) = run_secs {
@@ -422,7 +403,10 @@ fn run_headless(
         while start.elapsed() < std::time::Duration::from_secs(secs) {
             while let Ok(ev) = event_rx.try_recv() {
                 apply_event(&state, &ev);
-                handle_event(ev, &mut conn, &mut call, &mut dial_sent);
+                handle_event(&ev);
+                if let Some(number) = &auto_dial {
+                    maybe_auto_dial(&state, &cmd_tx, number, &mut dial_sent);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(EVENT_POLL_MS));
         }
@@ -449,36 +433,31 @@ fn run_headless(
         let tx_events = cmd_tx.clone();
         let state_printer = state.clone();
         let printer = std::thread::spawn(move || {
-            let mut conn = ConnStatus::Disconnected;
-            let mut call = CallStatus::Ready;
             let mut dial_sent = false;
             let auto_dial = auto_dial.clone();
             while let Ok(ev) = event_rx.recv() {
                 apply_event(&state_printer, &ev);
                 match &ev {
-                    ControlEvent::ConnStatus(s) => conn = *s,
-                    ControlEvent::CallStatus(cs) => call = cs.clone(),
-                    ControlEvent::Log(m) => {
-                        println!("  log: {}", m);
+                    ControlEvent::Log(message) => {
+                        println!("  log: {message}");
                         continue;
                     }
                     ControlEvent::Session(_) => {
                         println!("  [audio session negotiated]");
                         continue;
                     }
-                    _ => continue,
-                }
-                if conn == ConnStatus::Connected {
-                    println!("STATUS: {} · {}", conn.label(), call.label());
-                } else {
-                    println!("STATUS: {}", conn.label());
-                }
-                if conn == ConnStatus::Connected && !dial_sent
-                    && let Some(num) = &auto_dial {
-                        println!("STATUS: auto-dialing {}", num);
-                        let _ = tx_events.send(ControlCmd::Dial(num.clone()));
-                        dial_sent = true;
+                    ControlEvent::Incoming(caller) => {
+                        println!("  [incoming from {caller}]");
+                        continue;
                     }
+                    ControlEvent::Levels(_, _) => continue,
+                    ControlEvent::ConnStatus(_) | ControlEvent::CallStatus(_) => {
+                        print_status_snapshot(&state_printer);
+                    }
+                }
+                if let Some(number) = &auto_dial {
+                    maybe_auto_dial(&state_printer, &tx_events, number, &mut dial_sent);
+                }
             }
         });
 
@@ -512,28 +491,48 @@ fn run_headless(
                 "dial" => {
                     if parts.len() < 2 {
                         println!("usage: dial <number>");
-                    } else {
+                    } else if state.blocking_lock().can_dial(parts[1]) {
                         let _ = cmd_tx.send(ControlCmd::Dial(parts[1].to_string()));
+                    } else {
+                        println!("STATUS: cannot dial (not connected or call active)");
                     }
                 }
                 "dtmf" => {
                     if parts.len() < 2 {
                         println!("usage: dtmf <digits>");
-                    } else {
+                    } else if state.blocking_lock().can_dtmf() {
                         let _ = cmd_tx.send(ControlCmd::SendDtmf(parts[1].to_string()));
+                    } else {
+                        println!("STATUS: DTMF is only available during an established call");
                     }
                 }
                 "hangup" => {
-                    let _ = cmd_tx.send(ControlCmd::Hangup);
+                    if state.blocking_lock().can_hangup() {
+                        let _ = cmd_tx.send(ControlCmd::Hangup);
+                    } else {
+                        println!("STATUS: no active call to hang up");
+                    }
                 }
                 "answer" => {
-                    let _ = cmd_tx.send(ControlCmd::Answer);
+                    if state.blocking_lock().can_answer() {
+                        let _ = cmd_tx.send(ControlCmd::Answer);
+                    } else {
+                        println!("STATUS: no incoming call to answer");
+                    }
                 }
                 "hold" => {
-                    let _ = cmd_tx.send(ControlCmd::Hold);
+                    if state.blocking_lock().can_hold() {
+                        let _ = cmd_tx.send(ControlCmd::Hold);
+                    } else {
+                        println!("STATUS: hold is only available during an established call");
+                    }
                 }
                 "resume" => {
-                    let _ = cmd_tx.send(ControlCmd::Resume);
+                    if state.blocking_lock().can_resume() {
+                        let _ = cmd_tx.send(ControlCmd::Resume);
+                    } else {
+                        println!("STATUS: call is not on hold");
+                    }
                 }
                 "mute" => {
                     mute.store(true, std::sync::atomic::Ordering::Relaxed);
