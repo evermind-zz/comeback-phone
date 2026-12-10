@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 /// of a test regardless of how the audio stream is torn down.
 pub type SharedRecorder = Arc<Mutex<Option<WavRecorder>>>;
 
+const WAV_FMT_CHUNK_SIZE: u32 = 16;
+const WAV_BITS_PER_SAMPLE: u16 = 16;
+const WAV_RIFF_OVERHEAD: u32 = 36;
+#[cfg(test)]
+const WAV_HEADER_BYTES: u32 = WAV_RIFF_OVERHEAD + 8;
+
 pub fn shared(rec: WavRecorder) -> SharedRecorder {
     Arc::new(Mutex::new(Some(rec)))
 }
@@ -65,7 +71,7 @@ impl WavRecorder {
         #[cfg(not(unix))]
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);
-        write_header(&mut w, 0, sample_rate, channels, 16)?;
+        write_header(&mut w, 0, sample_rate, channels, WAV_BITS_PER_SAMPLE)?;
         Ok(Self {
             w,
             data_bytes: 0,
@@ -102,7 +108,13 @@ impl WavRecorder {
         let mut f = self.w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         let mut w = BufWriter::new(f);
-        write_header(&mut w, self.data_bytes, self.sample_rate, self.channels, 16)?;
+        write_header(
+            &mut w,
+            self.data_bytes,
+            self.sample_rate,
+            self.channels,
+            WAV_BITS_PER_SAMPLE,
+        )?;
         w.flush()?;
         Ok(())
     }
@@ -117,14 +129,14 @@ fn write_header<W: Write>(
 ) -> std::io::Result<()> {
     let block_align = channels * bits / 8;
     let byte_rate = sample_rate * block_align as u32;
-    let riff_size = 36 + data_bytes;
+    let riff_size = WAV_RIFF_OVERHEAD + data_bytes;
 
     w.write_all(b"RIFF")?;
     w.write_all(&riff_size.to_le_bytes())?;
     w.write_all(b"WAVE")?;
 
     w.write_all(b"fmt ")?;
-    w.write_all(&16u32.to_le_bytes())?; // fmt chunk size
+    w.write_all(&WAV_FMT_CHUNK_SIZE.to_le_bytes())?;
     w.write_all(&1u16.to_le_bytes())?; // PCM
     w.write_all(&channels.to_le_bytes())?;
     w.write_all(&sample_rate.to_le_bytes())?;
@@ -146,7 +158,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("wavtest-{}.wav", std::process::id()));
         {
-            let mut r = WavRecorder::create(&path, 8000, 1).unwrap();
+            let mut r = WavRecorder::create(&path, crate::audio::AUDIO_RATE, 1).unwrap();
             r.write_samples(&[0i16, 100, -100, 32767, -32768]).unwrap();
             r.finish().unwrap();
         }
@@ -154,7 +166,7 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         // 44 byte header + 5 samples * 2 bytes
-        assert_eq!(bytes.len(), 44 + 10);
+        assert_eq!(bytes.len() as u32, WAV_HEADER_BYTES + 10);
         let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
         assert_eq!(data_len, 10);
         let _ = std::fs::remove_file(&path);
@@ -167,7 +179,7 @@ mod tests {
     fn header_is_8k_mono_16bit() {
         let path = std::env::temp_dir().join(format!("wavhdr-{}.wav", std::process::id()));
         {
-            let mut r = WavRecorder::create(&path, 8000, 1).unwrap();
+            let mut r = WavRecorder::create(&path, crate::audio::AUDIO_RATE, 1).unwrap();
             r.write_samples(&[1i16, 2, 3]).unwrap();
             r.finish().unwrap();
         }
@@ -175,16 +187,25 @@ mod tests {
         assert_eq!(&b[0..4], b"RIFF");
         assert_eq!(&b[8..12], b"WAVE");
         assert_eq!(&b[12..16], b"fmt ");
-        assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 16);
+        assert_eq!(
+            u32::from_le_bytes(b[16..20].try_into().unwrap()),
+            WAV_FMT_CHUNK_SIZE
+        );
         assert_eq!(u16::from_le_bytes(b[20..22].try_into().unwrap()), 1); // PCM
         assert_eq!(u16::from_le_bytes(b[22..24].try_into().unwrap()), 1); // mono
         assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 8000);
         assert_eq!(u32::from_le_bytes(b[28..32].try_into().unwrap()), 16000);
         assert_eq!(u16::from_le_bytes(b[32..34].try_into().unwrap()), 2);
-        assert_eq!(u16::from_le_bytes(b[34..36].try_into().unwrap()), 16);
+        assert_eq!(
+            u16::from_le_bytes(b[34..36].try_into().unwrap()),
+            WAV_BITS_PER_SAMPLE
+        );
         assert_eq!(&b[36..40], b"data");
         assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 6);
-        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36 + 6);
+        assert_eq!(
+            u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            WAV_RIFF_OVERHEAD + 6
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -194,15 +215,18 @@ mod tests {
     fn zero_samples_finish_is_valid_wav() {
         let path = std::env::temp_dir().join(format!("wavempty-{}.wav", std::process::id()));
         {
-            let r = WavRecorder::create(&path, 8000, 1).unwrap();
+            let r = WavRecorder::create(&path, crate::audio::AUDIO_RATE, 1).unwrap();
             r.finish().unwrap();
         }
         let b = std::fs::read(&path).unwrap();
-        assert_eq!(b.len(), 44);
+        assert_eq!(b.len() as u32, WAV_HEADER_BYTES);
         assert_eq!(&b[0..4], b"RIFF");
         assert_eq!(&b[36..40], b"data");
         assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36);
+        assert_eq!(
+            u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            WAV_RIFF_OVERHEAD
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -51,7 +51,10 @@ struct SilenceGate {
 impl SilenceGate {
     fn new() -> Self {
         Self {
-            vad: VoiceActivityDetectorWrapper::new(detect_backend(), 8000),
+            vad: VoiceActivityDetectorWrapper::new(
+                detect_backend(),
+                crate::audio::AUDIO_RATE as i32,
+            ),
             hold: 0,
             gain: 1.0,
             vad_run: 0,
@@ -285,7 +288,7 @@ fn engine_config(stages: Stages) -> Config {
 }
 
 fn build_engine(stages: Stages) -> AudioProcessing {
-    let stream = StreamConfig::new(8000, 1);
+    let stream = StreamConfig::new(crate::audio::AUDIO_RATE, 1);
     AudioProcessing::builder()
         .config(engine_config(stages))
         .capture_config(stream)
@@ -300,7 +303,7 @@ mod tests {
     #[test]
     fn preserves_sample_count() {
         let mut ns = NoiseSuppressor::new();
-        let input = vec![0.1f32; 8000];
+        let input = vec![0.1f32; crate::audio::AUDIO_RATE as usize];
         let out = ns.process(&input, true, 1.0, true, false, false);
         // Output is emitted in whole 80-sample frames.
         assert_eq!(out.len(), 8000);
@@ -310,8 +313,8 @@ mod tests {
     fn output_stays_finite() {
         let mut ns = NoiseSuppressor::with_level(NoiseSuppressionLevel::High);
         let mut out = Vec::new();
-        for n in 0..16000 {
-            let t = n as f32 / 8000.0;
+        for n in 0..(crate::audio::AUDIO_RATE as usize * 2) {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let noise = 0.02 * (2.0 * std::f32::consts::PI * 300.0 * t).sin();
             let speech = if (0.5..1.5).contains(&t) {
                 0.4 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin()
@@ -334,10 +337,10 @@ mod tests {
         let mut sum_in = 0.0f64;
         let mut sum_out = 0.0f64;
         for n in 0..24000 {
-            let t = n as f32 / 8000.0;
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let s = 0.05 * (2.0 * std::f32::consts::PI * 200.0 * t).sin();
             let o = ns.process(&[s], true, 1.0, true, false, false);
-            if n > 16000 {
+            if n > crate::audio::AUDIO_RATE as usize * 2 {
                 // skip warm-up
                 sum_in += (s as f64).abs();
                 sum_out += o.iter().map(|v| (*v as f64).abs()).sum::<f64>();
@@ -355,8 +358,8 @@ mod tests {
         // finite, and must preserve the sample count.
         let mut ns = NoiseSuppressor::new();
         let mut out = Vec::new();
-        for n in 0..8000 {
-            let t = n as f32 / 8000.0;
+        for n in 0..crate::audio::AUDIO_RATE as usize {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
             let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
             ns.feed_render(&[far]);
@@ -372,8 +375,8 @@ mod tests {
         // while AEC is on must still run the processing pipeline.
         let mut ns = NoiseSuppressor::new();
         let mut out = Vec::new();
-        for n in 0..8000 {
-            let t = n as f32 / 8000.0;
+        for n in 0..crate::audio::AUDIO_RATE as usize {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let far = 0.3 * (2.0 * std::f32::consts::PI * 500.0 * t).sin();
             let near = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
             ns.feed_render(&[far]);
@@ -404,7 +407,7 @@ mod tests {
             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let s = ((rng >> 16) as f32 / 32768.0 - 1.0) * 0.02;
             let o = ns.process(&[s], false, 0.35, false, false, true);
-            if n > 16000 {
+            if n > crate::audio::AUDIO_RATE as usize * 2 {
                 sum_in += (s as f64).abs();
                 sum_out += o.iter().map(|v| (*v as f64).abs()).sum::<f64>();
             }
@@ -421,18 +424,18 @@ mod tests {
         // immediately (fast energy attack, not only the VAD).
         let mut ns = NoiseSuppressor::new();
         let mut rng = 0x9e37_79b9u32;
-        for _ in 0..8000 {
+        for _ in 0..crate::audio::AUDIO_RATE as usize {
             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let s = ((rng >> 16) as f32 / 32768.0 - 1.0) * 0.01;
             let _ = ns.process(&[s], false, 0.35, false, false, true);
         }
         let mut sum_in = 0.0f64;
         let mut sum_out = 0.0f64;
-        for n in 0..1600 {
-            let t = n as f32 / 8000.0;
+        for n in 0..(crate::audio::FRAME_SAMPLES * 10) {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let s = 0.3 * (2.0 * std::f32::consts::PI * 300.0 * t).sin();
             let o = ns.process(&[s], false, 0.35, false, false, true);
-            if n >= 160 {
+            if n >= crate::audio::FRAME_SAMPLES {
                 sum_in += (s as f64).abs();
                 sum_out += o.iter().map(|v| (*v as f64).abs()).sum::<f64>();
             }
@@ -447,8 +450,8 @@ mod tests {
     fn silence_gate_keeps_output_finite() {
         let mut ns = NoiseSuppressor::new();
         let mut out = Vec::new();
-        for n in 0..16000 {
-            let t = n as f32 / 8000.0;
+        for n in 0..(crate::audio::AUDIO_RATE as usize * 2) {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let s = 0.1 * (2.0 * std::f32::consts::PI * 800.0 * t).sin();
             out.extend(ns.process(&[s], false, 0.35, false, false, true));
         }
@@ -460,8 +463,8 @@ mod tests {
     fn agc_keeps_output_finite_and_bounded() {
         let mut ns = NoiseSuppressor::new();
         let mut out = Vec::new();
-        for n in 0..16000 {
-            let t = n as f32 / 8000.0;
+        for n in 0..(crate::audio::AUDIO_RATE as usize * 2) {
+            let t = n as f32 / crate::audio::AUDIO_RATE as f32;
             let s = 0.05 * (2.0 * std::f32::consts::PI * 800.0 * t).sin();
             out.extend(ns.process(&[s], true, 0.35, false, true, false));
         }

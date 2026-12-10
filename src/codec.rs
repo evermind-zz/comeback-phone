@@ -97,13 +97,13 @@ mod tests {
 
     #[test]
     fn encode_decode_consistency() {
-        let mut pcm = [0i16; 160];
+        let mut pcm = [0i16; crate::crypto::AUDIO_PAYLOAD];
         for (i, sample) in pcm.iter_mut().enumerate() {
             *sample = (i as i16) * 200 - 16000;
         }
-        let mut alaw = [0u8; 160];
+        let mut alaw = [0u8; crate::crypto::AUDIO_PAYLOAD];
         encode_pcm_to_alaw(&pcm, &mut alaw);
-        let mut out = [0i16; 160];
+        let mut out = [0i16; crate::crypto::AUDIO_PAYLOAD];
         decode_alaw_to_pcm(&alaw, &mut out);
         for (decoded, original) in out.iter().zip(pcm.iter()) {
             assert!((decoded - original).abs() < 1024);

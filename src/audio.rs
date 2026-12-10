@@ -824,7 +824,7 @@ mod tests {
         let fs = 48_000u32;
         let mut out = vec![0.0f32; 4800];
         let mut tone_rms = |freq: f32| {
-            let mut r = CallbackResampler::new(fs, 8000);
+            let mut r = CallbackResampler::new(fs, AUDIO_RATE);
             let input: Vec<f32> = (0..4800)
                 .map(|n| (2.0 * std::f32::consts::PI * freq * n as f32 / fs as f32).sin())
                 .collect();

@@ -9,6 +9,11 @@ use crossbeam_channel::unbounded;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+const WINDOW_WIDTH: f32 = 420.0;
+const WINDOW_HEIGHT: f32 = 740.0;
+const WINDOW_MIN_WIDTH: f32 = 360.0;
+const WINDOW_MIN_HEIGHT: f32 = 620.0;
+
 #[derive(Parser)]
 #[command(name = "comeback-phone", version, about = "Native Rust dialer for Baresip")]
 struct Cli {
@@ -205,8 +210,8 @@ fn run_gui(config: AppConfig) {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([420.0, 740.0])
-            .with_min_inner_size([360.0, 620.0]),
+            .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+            .with_min_inner_size([WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

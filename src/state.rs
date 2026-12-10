@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroize;
 
+const LOG_MAX_LINES: usize = 200;
+const LOG_DRAIN_LINES: usize = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnStatus {
     Disconnected,
@@ -83,8 +86,8 @@ impl AppState {
 
     pub fn log(&mut self, msg: impl Into<String>) {
         self.logs.push(msg.into());
-        if self.logs.len() > 200 {
-            self.logs.drain(0..50);
+        if self.logs.len() > LOG_MAX_LINES {
+            self.logs.drain(0..LOG_DRAIN_LINES);
         }
     }
 
