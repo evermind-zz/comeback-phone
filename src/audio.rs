@@ -10,6 +10,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+/// Sample rate of the call path.
+pub const AUDIO_RATE: u32 = 8000;
+/// One 20 ms frame at AUDIO_RATE.
+pub const FRAME_SAMPLES: usize = crate::crypto::AUDIO_PAYLOAD;
+/// Bytes per second of 8 kHz mono 16-bit PCM.
+pub const AUDIO_BYTES_PER_SEC: f64 = (AUDIO_RATE as f64) * 2.0;
+/// ~200 ms of playback buffering.
+const PLAYBACK_MAX_SAMPLES: usize = (AUDIO_RATE as usize) / 5;
+const QUEUE_CAPACITY: usize = 2048;
+const RECORDER_CHANNEL_CAPACITY: usize = 256;
+const RESAMPLER_SLACK: usize = 16;
+const MIC_FRAME_CHANNEL_CAPACITY: usize = 100;
+
 /// Which recording sink a sample block belongs to.
 #[derive(Clone, Copy)]
 enum RecTarget {
@@ -290,7 +303,7 @@ struct OutputResampler {
 impl OutputResampler {
     fn new(out_rate: u32) -> Self {
         Self {
-            step: 8000.0 / (out_rate.max(1) as f64),
+            step: AUDIO_RATE as f64 / (out_rate.max(1) as f64),
             phase: 0.0,
             prev: 0.0,
             curr: 0.0,
@@ -332,7 +345,7 @@ impl OutputResampler {
 pub fn start(
     mic_name: Option<&str>,
     spk_name: Option<&str>,
-    mic_tx: mpsc::Sender<[u8; 160]>,
+    mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
     mut spk_rx: mpsc::Receiver<Vec<u8>>,
     controls: AudioControls,
 ) -> Result<AudioHandles, AudioError> {
@@ -375,15 +388,15 @@ pub fn start(
         cpal::SupportedBufferSize::Unknown => (in_rate / 10) as usize, // 100 ms
     }
     .max((in_rate / 50) as usize); // at least one 20 ms period
-    let max_resampled = ((max_in_frames as f64 * 8000.0 / in_rate.max(1) as f64).ceil()
+    let max_resampled = ((max_in_frames as f64 * AUDIO_RATE as f64 / in_rate.max(1) as f64).ceil()
         as usize)
         + 16;
 
     // Channel for PCMA frames from mic callback to network thread
     let (pcma_tx, pcma_rx): (
-        crossbeam_channel::Sender<[u8; 160]>,
-        crossbeam_channel::Receiver<[u8; 160]>,
-    ) = crossbeam_channel::bounded(100);
+        crossbeam_channel::Sender<[u8; FRAME_SAMPLES]>,
+        crossbeam_channel::Receiver<[u8; FRAME_SAMPLES]>,
+    ) = crossbeam_channel::bounded(MIC_FRAME_CHANNEL_CAPACITY);
 
     // Speaker audio and its recording copy flow through lock-free channels;
     // the audio callbacks own the queues and never take a mutex.
@@ -395,7 +408,7 @@ pub fn start(
 
     // Recording writes are blocking file I/O; keep them out of the audio
     // callback by handing samples to a writer thread.
-    let (rec_tx, rec_rx) = crossbeam_channel::bounded::<(RecTarget, [i16; 160])>(256);
+    let (rec_tx, rec_rx) = crossbeam_channel::bounded::<(RecTarget, [i16; FRAME_SAMPLES])>(RECORDER_CHANNEL_CAPACITY);
     {
         let rec_controls = controls.clone();
         std::thread::spawn(move || {
@@ -415,8 +428,8 @@ pub fn start(
     }
 
     // Callback-local state: owned by the audio callback, no locks needed.
-    let mut resampler = CallbackResampler::new(in_rate, 8000);
-    let mut accum: Vec<f32> = Vec::with_capacity(max_resampled + 160);
+    let mut resampler = CallbackResampler::new(in_rate, AUDIO_RATE);
+    let mut accum: Vec<f32> = Vec::with_capacity(max_resampled + FRAME_SAMPLES);
     let mut cleaned_buf: Vec<f32> = Vec::with_capacity(max_resampled);
     let mut mono_buf: Vec<f32> = Vec::with_capacity(max_in_frames);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(max_resampled);
@@ -425,7 +438,7 @@ pub fn start(
     mono_buf.resize(max_in_frames, 0.0);
     resampled_buf.resize(max_resampled, 0.0);
     cleaned_buf.resize(max_resampled, 0.0);
-    accum.resize(max_resampled + 160, 0.0);
+    accum.resize(max_resampled + FRAME_SAMPLES, 0.0);
     for v in [&mono_buf, &resampled_buf, &cleaned_buf, &accum] {
         lock_vec(v);
     }
@@ -434,9 +447,9 @@ pub fn start(
     accum.clear();
     let mut denoiser = NoiseSuppressor::new();
     // Prime the DSP state so its internal buffers are warm too.
-    let _ = denoiser.process(&[0.0f32; 160], true, 0.35, true, true, true);
-    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(2048);
-    spk_rec_local.extend(std::iter::repeat_n(0i16, 2048));
+    let _ = denoiser.process(&[0.0f32; FRAME_SAMPLES], true, crate::config::DEFAULT_NOISE_STRENGTH, true, true, true);
+    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(QUEUE_CAPACITY);
+    spk_rec_local.extend(std::iter::repeat_n(0i16, QUEUE_CAPACITY));
     {
         let (a, b) = spk_rec_local.as_slices();
         lock_pages(a.as_ptr(), std::mem::size_of_val(a));
@@ -464,7 +477,7 @@ pub fn start(
                 mic_controls.mic_level.store(peak.to_bits(), Ordering::Relaxed);
 
                 // Resample to 8kHz into the preallocated scratch buffer
-                let est = ((mono_buf.len() as f64 * 8000.0 / in_rate.max(1) as f64).ceil() as usize) + 16;
+                let est = ((mono_buf.len() as f64 * AUDIO_RATE as f64 / in_rate.max(1) as f64).ceil() as usize) + RESAMPLER_SLACK;
                 if resampled_buf.len() < est {
                     resampled_buf.resize(est, 0.0);
                 }
@@ -496,27 +509,27 @@ pub fn start(
                 while let Ok(chunk) = spk_rec_rx.try_recv() {
                     spk_rec_local.extend(chunk);
                 }
-                while spk_rec_local.len() > 1600 {
+                while spk_rec_local.len() > PLAYBACK_MAX_SAMPLES {
                     spk_rec_local.pop_front();
                 }
 
                 // Emit 160-sample (20ms) PCMA frames
-                while accum.len() >= 160 {
-                    let mut frame = [0.0f32; 160];
-                    for (dst, src) in frame.iter_mut().zip(accum.drain(..160)) {
+                while accum.len() >= FRAME_SAMPLES {
+                    let mut frame = [0.0f32; FRAME_SAMPLES];
+                    for (dst, src) in frame.iter_mut().zip(accum.drain(..FRAME_SAMPLES)) {
                         *dst = src;
                     }
-                    let mut pcm = [0i16; 160];
+                    let mut pcm = [0i16; FRAME_SAMPLES];
                     for (i, s) in frame.iter().enumerate() {
                         let v = (s * 32767.0).clamp(-32768.0, 32767.0);
                         pcm[i] = v as i16;
                     }
-                    let mut spk_pcm = [0i16; 160];
+                    let mut spk_pcm = [0i16; FRAME_SAMPLES];
                     for s in spk_pcm.iter_mut() {
                         *s = spk_rec_local.pop_front().unwrap_or(0);
                     }
-                    let mut mix = [0i16; 160];
-                    for i in 0..160 {
+                    let mut mix = [0i16; FRAME_SAMPLES];
+                    for i in 0..FRAME_SAMPLES {
                         let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
                         mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                     }
@@ -524,7 +537,7 @@ pub fn start(
                     let _ = rec_tx.try_send((RecTarget::Mic, pcm));
                     let _ = rec_tx.try_send((RecTarget::Spk, spk_pcm));
                     let _ = rec_tx.try_send((RecTarget::Mix, mix));
-                    let mut alaw = [0u8; 160];
+                    let mut alaw = [0u8; FRAME_SAMPLES];
                     codec::encode_pcm_to_alaw(&pcm, &mut alaw);
                     let _ = pcma_tx.try_send(alaw);
                 }
@@ -537,8 +550,8 @@ pub fn start(
 
     // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
     let mut out_resampler = OutputResampler::new(out_rate);
-    let mut q: VecDeque<f32> = VecDeque::with_capacity(2048);
-    q.extend(std::iter::repeat_n(0.0f32, 2048));
+    let mut q: VecDeque<f32> = VecDeque::with_capacity(QUEUE_CAPACITY);
+    q.extend(std::iter::repeat_n(0.0f32, QUEUE_CAPACITY));
     {
         let (a, b) = q.as_slices();
         lock_pages(a.as_ptr(), std::mem::size_of_val(a));
@@ -556,7 +569,7 @@ pub fn start(
                     q.extend(chunk);
                 }
                 // Cap at ~200ms to bound latency.
-                while q.len() > 1600 {
+                while q.len() > PLAYBACK_MAX_SAMPLES {
                     q.pop_front();
                 }
                 let mut peak = 0.0f32;
@@ -590,8 +603,8 @@ pub fn start(
     let spk_rec_controls = controls.clone();
     std::thread::spawn(move || {
         while let Some(frame) = spk_rx.blocking_recv() {
-            let n = frame.len().min(160);
-            let mut pcm = [0i16; 160];
+            let n = frame.len().min(FRAME_SAMPLES);
+            let mut pcm = [0i16; FRAME_SAMPLES];
             codec::decode_alaw_to_pcm(&frame[..n], &mut pcm[..n]);
             let _ = spk_rec_tx.try_send(pcm[..n].to_vec());
             // Feed the far-end signal to the AEC as its reference. This is the

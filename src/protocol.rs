@@ -3,6 +3,28 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Control command names. Keep in sync with ctrl_tcp.c.
+pub mod cmd {
+    pub const AUTH: &str = "auth";
+    pub const KX_HELLO: &str = "kx_hello";
+    pub const GET_AUDIO_SESSION: &str = "get_audio_session";
+    pub const GET_CALL_STATE: &str = "get_call_state";
+    pub const GET_STATUS: &str = "get_status";
+    pub const DIAL: &str = "dial";
+    pub const ACCEPT: &str = "accept";
+    pub const HANGUP: &str = "hangup";
+    pub const HOLD: &str = "hold";
+    pub const RESUME: &str = "resume";
+    pub const SNDCODE: &str = "sndcode";
+}
+
+/// Default ports. Control is TCP, audio is UDP and TCP on the same number.
+pub const DEFAULT_CTRL_PORT: u16 = 4444;
+pub const DEFAULT_AUDIO_PORT: u16 = 5000;
+
+/// Capacity of the audio frame channels between the audio and network tasks.
+pub const MIC_CHANNEL_CAPACITY: usize = 64;
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct CtrlMessage {
     #[serde(default)]

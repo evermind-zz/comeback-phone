@@ -1,4 +1,4 @@
-use comeback_phone::audio::AudioControls;
+use comeback_phone::audio::{AudioControls, AUDIO_BYTES_PER_SEC, AUDIO_RATE};
 use comeback_phone::audio_devices;
 use comeback_phone::config::{AppConfig, AudioTransport};
 use comeback_phone::control::{ControlCmd, ControlEvent};
@@ -260,7 +260,7 @@ fn run_headless(
     let spk_recorder = match &record_spk {
         Some(path) => match comeback_phone::recorder::WavRecorder::create(
             std::path::Path::new(path),
-            8000,
+            AUDIO_RATE,
             1,
         ) {
             Ok(r) => {
@@ -282,7 +282,7 @@ fn run_headless(
     let mic_recorder = match &record_mic {
         Some(path) => match comeback_phone::recorder::WavRecorder::create(
             std::path::Path::new(path),
-            8000,
+            AUDIO_RATE,
             1,
         ) {
             Ok(r) => {
@@ -304,7 +304,7 @@ fn run_headless(
     let mix_recorder = match &record_mix {
         Some(path) => match comeback_phone::recorder::WavRecorder::create(
             std::path::Path::new(path),
-            8000,
+            AUDIO_RATE,
             1,
         ) {
             Ok(r) => {
@@ -576,7 +576,7 @@ fn run_headless(
             println!(
                 "STATUS: speaker recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
-                bytes as f64 / 16000.0
+                bytes as f64 / AUDIO_BYTES_PER_SEC
             );
         }
     if let Some(rec) = &mic_recorder
@@ -584,7 +584,7 @@ fn run_headless(
             println!(
                 "STATUS: mic recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
-                bytes as f64 / 16000.0
+                bytes as f64 / AUDIO_BYTES_PER_SEC
             );
         }
     if let Some(rec) = &mix_recorder
@@ -592,7 +592,7 @@ fn run_headless(
             println!(
                 "STATUS: mix recording finalized: {} bytes PCM ({:.1}s @ 8kHz mono)",
                 bytes,
-                bytes as f64 / 16000.0
+                bytes as f64 / AUDIO_BYTES_PER_SEC
             );
         }
     rt.shutdown_background();

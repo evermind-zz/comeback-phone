@@ -14,12 +14,10 @@ fn default_volume() -> f32 {
 
 /// Default noise-suppression strength: moderate (~12 dB) sounds natural;
 /// the top of the range is WebRTC's "very high" (~21 dB) and can pump.
-fn default_noise_strength() -> f32 {
-    0.35
-}
+pub const DEFAULT_NOISE_STRENGTH: f32 = 0.35;
 
-fn default_true_bool() -> bool {
-    true
+fn default_noise_strength() -> f32 {
+    DEFAULT_NOISE_STRENGTH
 }
 
 /// Audio transport between dialer and Baresip. UDP is the default;
@@ -55,20 +53,20 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_connect: bool,
     /// Microphone noise suppression (WebRTC NS, classic DSP).
-    #[serde(default = "default_true_bool")]
+    #[serde(default = "default_true")]
     pub noise_cancel: bool,
     /// Noise cancellation level (0.0..1.0 mapping to WebRTC Low→VeryHigh).
     #[serde(default = "default_noise_strength")]
     pub noise_strength: f32,
     /// Acoustic echo cancellation (WebRTC AEC3, classic DSP).
-    #[serde(default = "default_true_bool")]
+    #[serde(default = "default_true")]
     pub echo_cancel: bool,
     /// Automatic gain control (WebRTC AGC2). Enabled by default; can be
     /// disabled if it lifts too much background noise.
-    #[serde(default = "default_true_bool")]
+    #[serde(default = "default_true")]
     pub agc: bool,
     /// VAD-driven silence gate (suppresses background noise between words).
-    #[serde(default = "default_true_bool")]
+    #[serde(default = "default_true")]
     pub silence_gate: bool,
     /// Whether recording was active when the app was last closed.
     #[serde(default)]

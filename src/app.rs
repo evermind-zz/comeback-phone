@@ -1,4 +1,4 @@
-use crate::audio::{AudioControls, AudioHandles};
+use crate::audio::{AudioControls, AudioHandles, AUDIO_BYTES_PER_SEC, AUDIO_RATE, FRAME_SAMPLES};
 use crate::control::{ControlCmd, ControlEvent};
 use crate::recorder::{self, SharedRecorder, WavRecorder};
 use crate::state::{AppState, CallStatus, ConnStatus};
@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 pub struct ComeBackPhoneApp {
     pub cmd_tx: Sender<ControlCmd>,
     pub event_rx: Receiver<ControlEvent>,
-    pub mic_tx: mpsc::Sender<[u8; 160]>,
+    pub mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
     pub spk_rx: Option<mpsc::Receiver<Vec<u8>>>,
     pub state: Arc<tokio::sync::Mutex<AppState>>,
     pub rt: Handle,
@@ -30,7 +30,7 @@ impl ComeBackPhoneApp {
     pub fn new(
         cmd_tx: Sender<ControlCmd>,
         event_rx: Receiver<ControlEvent>,
-        mic_tx: mpsc::Sender<[u8; 160]>,
+        mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
         spk_rx: mpsc::Receiver<Vec<u8>>,
         state: Arc<tokio::sync::Mutex<AppState>>,
         rt: Handle,
@@ -89,7 +89,7 @@ impl ComeBackPhoneApp {
 
         if record_mix {
             let mix_path = base.join(format!("rec-{}-mix.wav", ts));
-            match WavRecorder::create(&mix_path, 8000, 1) {
+            match WavRecorder::create(&mix_path, AUDIO_RATE, 1) {
                 Ok(mr) => {
                     let m_shared = recorder::shared(mr);
                     if let Ok(mut g) = self.audio_controls.mix_recorder.lock() {
@@ -113,8 +113,8 @@ impl ComeBackPhoneApp {
         let mic_path = base.join(format!("rec-{}-mic.wav", ts));
 
         match (
-            WavRecorder::create(&spk_path, 8000, 1),
-            WavRecorder::create(&mic_path, 8000, 1),
+            WavRecorder::create(&spk_path, AUDIO_RATE, 1),
+            WavRecorder::create(&mic_path, AUDIO_RATE, 1),
         ) {
             (Ok(sr), Ok(mr)) => {
                 let s_shared = recorder::shared(sr);
@@ -175,12 +175,12 @@ impl ComeBackPhoneApp {
             let _ = st.config.save();
         }
         if let Some(bytes) = xb {
-            st.log(format!("recording stopped (mix {:.1}s)", bytes as f64 / 16000.0));
+            st.log(format!("recording stopped (mix {:.1}s)", bytes as f64 / AUDIO_BYTES_PER_SEC));
         } else {
             st.log(format!(
                 "recording stopped (spk {:.1}s, mic {:.1}s)",
-                sb.unwrap_or(0) as f64 / 16000.0,
-                mb.unwrap_or(0) as f64 / 16000.0
+                sb.unwrap_or(0) as f64 / AUDIO_BYTES_PER_SEC,
+                mb.unwrap_or(0) as f64 / AUDIO_BYTES_PER_SEC
             ));
         }
     }

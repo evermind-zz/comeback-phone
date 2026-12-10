@@ -9,8 +9,8 @@ use crate::crypto::{
 };
 use crate::protocol::{
     decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes,
-    encode_tcp_audio_frame, from_json, to_json, CtrlMessage, Frame,
-    MAX_CTRL_FRAME, TCP_AUDIO_MAX_FRAME,
+    cmd, encode_tcp_audio_frame, from_json, to_json, CtrlMessage,
+    DEFAULT_AUDIO_PORT, Frame, MAX_CTRL_FRAME, TCP_AUDIO_MAX_FRAME,
 };
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
@@ -28,8 +28,16 @@ use zeroize::{Zeroize, Zeroizing};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-const DEFAULT_UDP_PORT: u16 = 5000;
-const DEFAULT_TCP_AUDIO_PORT: u16 = 5000;
+const RECONNECT_JITTER_MS: u64 = 200;
+const IDLE_POLL_MS: u64 = 50;
+const TCP_AUDIO_RETRY_MS: u64 = 500;
+const SESSION_POLL_MS: u64 = 100;
+const LOG_EVERY_PACKETS: u64 = 50;
+const TCP_AUDIO_SOCKET_BUF: u32 = 16 * 1024;
+const NETSTRING_SLACK: usize = 64;
+const TCP_MIC_CHANNEL_CAPACITY: usize = 64;
+const TCP_MSG_CHANNEL_CAPACITY: usize = 32;
+const CMD_CHANNEL_CAPACITY: usize = 32;
 
 /// Control-channel codec. Keys are derived from the ephemeral X25519 shared
 /// secret and the `session_id` returned by the server. The password is only
@@ -133,8 +141,8 @@ async fn tcp_audio_connect(addr: &str) -> std::io::Result<TcpStream> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let sock = TcpSocket::new_v4()?;
     // Small buffers bound bufferbloat; one audio frame is ~211 bytes.
-    let _ = sock.set_recv_buffer_size(16 * 1024);
-    let _ = sock.set_send_buffer_size(16 * 1024);
+    let _ = sock.set_recv_buffer_size(TCP_AUDIO_SOCKET_BUF);
+    let _ = sock.set_send_buffer_size(TCP_AUDIO_SOCKET_BUF);
     let stream = sock.connect(sock_addr).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
@@ -203,7 +211,7 @@ async fn recv_ctrl<R: AsyncReadExt + Unpin>(
             return None;
         }
         acc.extend_from_slice(&tmp[..n]);
-        if acc.len() > MAX_CTRL_FRAME + 32 {
+        if acc.len() > MAX_CTRL_FRAME + NETSTRING_SLACK {
             tracing::debug!("net: control frame exceeds maximum size");
             return None;
         }
@@ -243,7 +251,7 @@ fn hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
 pub async fn run(
     cmd_rx: crossbeam_channel::Receiver<ControlCmd>,
     event_tx: crossbeam_channel::Sender<ControlEvent>,
-    mic_pcma_rx: mpsc::Receiver<[u8; 160]>,
+    mic_pcma_rx: mpsc::Receiver<[u8; AUDIO_PAYLOAD]>,
     spk_pcma_tx: mpsc::Sender<Vec<u8>>,
     state: Arc<tokio::sync::Mutex<AppState>>,
 ) {
@@ -323,7 +331,7 @@ pub async fn run(
     // Channel carrying encrypted mic frames to the TCP audio task.
     // A single seq counter feeds both transports so the server replay window
     // stays consistent if the transport changes mid-session.
-    let (tcp_mic_tx, tcp_mic_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (tcp_mic_tx, tcp_mic_rx) = mpsc::channel::<Vec<u8>>(TCP_MIC_CHANNEL_CAPACITY);
     let state_mic = state.clone();
     tokio::spawn(async move {
         let mut mic_pcma_rx = mic_pcma_rx;
@@ -349,7 +357,7 @@ pub async fn run(
                         continue;
                     }
                     seq_counter += 1;
-                    if seq_counter.is_multiple_of(50) {
+                    if seq_counter.is_multiple_of(LOG_EVERY_PACKETS) {
                         tracing::debug!("audio: sent {} mic packets", seq_counter);
                     }
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
@@ -399,12 +407,12 @@ pub async fn run(
                 if seq_state.as_ref().map(|(sid, _)| *sid != sess.session_id).unwrap_or(true) {
                     seq_state = Some((sess.session_id, StrictSeq::new()));
                 }
-                let addr = format!("{}:{}", sess.server_host, sess.server_tcp_port.unwrap_or(DEFAULT_TCP_AUDIO_PORT));
+                let addr = format!("{}:{}", sess.server_host, sess.server_tcp_port.unwrap_or(DEFAULT_AUDIO_PORT));
                 let stream = match tcp_audio_connect(&addr).await {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::debug!("net: tcp audio connect to {} failed ({}), retrying", addr, e);
-                        sleep(Duration::from_millis(500)).await;
+                        sleep(Duration::from_millis(TCP_AUDIO_RETRY_MS)).await;
                         continue;
                     }
                 };
@@ -475,7 +483,7 @@ pub async fn run(
             Ok(ControlCmd::Shutdown) => { break; }
             Ok(_) => { continue; }
             Err(_) => {
-                sleep(Duration::from_millis(50)).await;
+                sleep(Duration::from_millis(IDLE_POLL_MS)).await;
                 continue;
             }
         }
@@ -503,7 +511,7 @@ pub async fn run(
                     tracing::debug!("net: TCP connected");
                     let token = format!("req-{}", attempt);
                     let auth_msg = CtrlMessage {
-                        command: "auth".into(),
+                        command: cmd::AUTH.into(),
                         params: serde_json::Value::String(password.to_string()),
                         token: Some(token.clone()),
                         ..Default::default()
@@ -519,7 +527,7 @@ pub async fn run(
                         let auth_key = derive_kx_auth_key(password.as_bytes());
                         let kx = KxClient::generate();
                         let hello = CtrlMessage {
-                            command: "kx_hello".into(),
+                            command: cmd::KX_HELLO.into(),
                             params: serde_json::Value::String(hex_encode(&kx.public)),
                             token: Some(token.clone()),
                             ..Default::default()
@@ -589,12 +597,12 @@ pub async fn run(
                         let _ = event_tx.send(ControlEvent::Log("connected".into()));
 
                         // Create per-connection channels
-                        let (tcp_msg_tx_sess, mut tcp_msg_rx_sess) = mpsc::channel::<CtrlMessage>(32);
-                        let (cmd_tx_sess, mut cmd_rx_sess) = mpsc::channel::<ControlCmd>(32);
+                        let (tcp_msg_tx_sess, mut tcp_msg_rx_sess) = mpsc::channel::<CtrlMessage>(TCP_MSG_CHANNEL_CAPACITY);
+                        let (cmd_tx_sess, mut cmd_rx_sess) = mpsc::channel::<ControlCmd>(CMD_CHANNEL_CAPACITY);
 
                         // Request audio session
                         let req = CtrlMessage {
-                            command: "get_audio_session".into(),
+                            command: cmd::GET_AUDIO_SESSION.into(),
                             ..Default::default()
                         };
                         let _ = send_ctrl(&mut wr, &crypto, &req).await;
@@ -603,7 +611,7 @@ pub async fn run(
                         // Resynchronise call state (in case a call is already active,
                         // e.g. when the dialer reconnects mid-call).
                         let state_req = CtrlMessage {
-                            command: "get_call_state".into(),
+                            command: cmd::GET_CALL_STATE.into(),
                             ..Default::default()
                         };
                         let _ = send_ctrl(&mut wr, &crypto, &state_req).await;
@@ -627,7 +635,7 @@ pub async fn run(
                                     }
                                     Ok(n) => {
                                         read_buf.extend_from_slice(&tmp[..n]);
-                                        if read_buf.len() > MAX_CTRL_FRAME + 32 {
+                                        if read_buf.len() > MAX_CTRL_FRAME + NETSTRING_SLACK {
                                             tracing::debug!("net: control frame exceeds maximum size");
                                             let _ = event_tx_tcp.send(ControlEvent::Log("tcp frame too large".into()));
                                             break;
@@ -701,7 +709,7 @@ pub async fn run(
                                                 && sid_bytes.len() == SESSION_ID_LEN {
                                                     let mut sid = [0u8; SESSION_ID_LEN];
                                                     sid.copy_from_slice(&sid_bytes);
-                                                    let port = msg.udp_port.unwrap_or(DEFAULT_UDP_PORT);
+                                                    let port = msg.udp_port.unwrap_or(DEFAULT_AUDIO_PORT);
                                                     let tcp_port = msg.tcp_port.filter(|p| *p != 0);
                                                     let st = state_sess.lock().await;
                                                     let host = st.config.server_host.clone();
@@ -770,7 +778,7 @@ pub async fn run(
                                             ControlCmd::Dial(n) => {
                                                 tracing::debug!("net: session mgr: sending dial {}", n);
                                                 let m = CtrlMessage {
-                                                    command: "dial".into(),
+                                                    command: cmd::DIAL.into(),
                                                     params: serde_json::Value::String(n),
                                                     ..Default::default()
                                                 };
@@ -778,46 +786,46 @@ pub async fn run(
                                             }
                                             ControlCmd::Answer => {
                                                 // Baresip's accept-incoming-call command is "accept"
-                                                let m = CtrlMessage { command: "accept".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::ACCEPT.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Hangup => {
-                                                let m = CtrlMessage { command: "hangup".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::HANGUP.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Hold => {
-                                                let m = CtrlMessage { command: "hold".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::HOLD.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::Resume => {
-                                                let m = CtrlMessage { command: "resume".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::RESUME.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::SendDtmf(digits) => {
                                                 let m = CtrlMessage {
-                                                    command: "sndcode".into(),
+                                                    command: cmd::SNDCODE.into(),
                                                     params: serde_json::Value::String(digits),
                                                     ..Default::default()
                                                 };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::GetStatus => {
-                                                let m = CtrlMessage { command: "get_status".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::GET_STATUS.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::GetCallState => {
-                                                let m = CtrlMessage { command: "get_call_state".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::GET_CALL_STATE.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             ControlCmd::RequestAudioSession => {
-                                                let m = CtrlMessage { command: "get_audio_session".into(), ..Default::default() };
+                                                let m = CtrlMessage { command: cmd::GET_AUDIO_SESSION.into(), ..Default::default() };
                                                 let _ = send_ctrl(&mut wr_sess, &crypto_sess, &m).await;
                                             }
                                             _ => {}
                                         }
                                     }
                                     // Periodic session update check
-                                    _ = sleep(Duration::from_millis(100)) => {
+                                    _ = sleep(Duration::from_millis(SESSION_POLL_MS)) => {
                                         // Check current value without waiting for change
                                         let _ = session_rx_sess.borrow();
                                     }
@@ -876,7 +884,7 @@ pub async fn run(
             let _ = event_tx.send(ControlEvent::ConnStatus(crate::state::ConnStatus::Disconnected));
             sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-            let jitter = rand::random::<u64>() % 200;
+            let jitter = rand::random::<u64>() % RECONNECT_JITTER_MS;
             sleep(Duration::from_millis(jitter)).await;
 
             if let Ok(ControlCmd::Disconnect) = cmd_rx.try_recv() {

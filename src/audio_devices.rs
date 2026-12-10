@@ -29,44 +29,41 @@ pub fn output_devices() -> Vec<DeviceInfo> {
         .unwrap_or_default()
 }
 
-pub fn find_input(name: &str) -> Option<cpal::Device> {
-    let host = cpal::default_host();
-    let devs: Vec<cpal::Device> = host.input_devices().ok()?.collect();
-    // Exact match first, then case-insensitive substring match
-    if let Some(d) = devs.iter().find(|d| {
-        d.description().ok().map(|desc| desc.name().to_string()).as_deref() == Some(name)
-    }) {
+const PREFERRED_DEVICE_PATTERNS: [&str; 3] = ["pipewire", "pulse", "default"];
+
+fn device_label(d: &cpal::Device) -> Option<String> {
+    d.description().ok().map(|desc| desc.name().to_string())
+}
+
+/// Exact match first, then a case-insensitive substring match.
+fn find_device(devices: Vec<cpal::Device>, name: &str) -> Option<cpal::Device> {
+    if let Some(d) = devices
+        .iter()
+        .find(|d| device_label(d).as_deref() == Some(name))
+    {
         return Some(d.clone());
     }
     let needle = name.to_lowercase();
-    devs.into_iter().find(|d| {
-        d.description()
-            .ok()
-            .map(|desc| desc.name().to_lowercase().contains(&needle))
+    devices.into_iter().find(|d| {
+        device_label(d)
+            .map(|n| n.to_lowercase().contains(&needle))
             .unwrap_or(false)
     })
+}
+
+pub fn find_input(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    find_device(host.input_devices().ok()?.collect(), name)
 }
 
 pub fn find_output(name: &str) -> Option<cpal::Device> {
     let host = cpal::default_host();
-    let devs: Vec<cpal::Device> = host.output_devices().ok()?.collect();
-    if let Some(d) = devs.iter().find(|d| {
-        d.description().ok().map(|desc| desc.name().to_string()).as_deref() == Some(name)
-    }) {
-        return Some(d.clone());
-    }
-    let needle = name.to_lowercase();
-    devs.into_iter().find(|d| {
-        d.description()
-            .ok()
-            .map(|desc| desc.name().to_lowercase().contains(&needle))
-            .unwrap_or(false)
-    })
+    find_device(host.output_devices().ok()?.collect(), name)
 }
 
 /// Pick a reasonable input device: prefer PulseAudio/PipeWire/default over raw hardware.
 pub fn pick_reasonable_input() -> Option<cpal::Device> {
-    for pref in ["pipewire", "pulse", "default"] {
+    for pref in PREFERRED_DEVICE_PATTERNS {
         if let Some(d) = find_input(pref) {
             return Some(d);
         }
@@ -78,7 +75,7 @@ pub fn pick_reasonable_input() -> Option<cpal::Device> {
 
 /// Pick a reasonable output device: prefer PulseAudio/PipeWire/default over raw hardware/HDMI.
 pub fn pick_reasonable_output() -> Option<cpal::Device> {
-    for pref in ["pipewire", "pulse", "default"] {
+    for pref in PREFERRED_DEVICE_PATTERNS {
         if let Some(d) = find_output(pref) {
             return Some(d);
         }
