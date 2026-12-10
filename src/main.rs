@@ -354,6 +354,31 @@ fn run_headless(
         println!("STATUS: {}", line);
     };
 
+    // Keep the shared state in sync with events. The network task gates mic
+    // streaming on AppState::in_call(), so headless mode must update it too.
+    let apply_event = |state: &Arc<tokio::sync::Mutex<AppState>>, ev: &ControlEvent| {
+        let mut st = state.blocking_lock();
+        match ev {
+            ControlEvent::ConnStatus(s) => st.conn_status = *s,
+            ControlEvent::CallStatus(cs) => {
+                if matches!(cs, CallStatus::Connected) {
+                    st.call_start = Some(std::time::Instant::now());
+                }
+                if matches!(cs, CallStatus::Ended | CallStatus::Ready) {
+                    st.call_start = None;
+                }
+                st.call_status = cs.clone();
+            }
+            ControlEvent::Incoming(c) => st.incoming_caller = Some(c.clone()),
+            ControlEvent::Session(s) => st.session = Some(s.clone()),
+            ControlEvent::Log(m) => st.log(m.clone()),
+            ControlEvent::Levels(m, s) => {
+                st.mic_level = *m;
+                st.spk_level = *s;
+            }
+        }
+    };
+
     let handle_event = |ev: ControlEvent,
                         conn: &mut ConnStatus,
                         call: &mut CallStatus,
@@ -385,6 +410,7 @@ fn run_headless(
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(secs) {
             while let Ok(ev) = event_rx.try_recv() {
+                apply_event(&state, &ev);
                 handle_event(ev, &mut conn, &mut call, &mut dial_sent);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -410,12 +436,14 @@ fn run_headless(
         };
         println!("headless mode. Type 'help' for commands (Up/Down for history).");
         let tx_events = cmd_tx.clone();
+        let state_printer = state.clone();
         let printer = std::thread::spawn(move || {
             let mut conn = ConnStatus::Disconnected;
             let mut call = CallStatus::Ready;
             let mut dial_sent = false;
             let auto_dial = auto_dial.clone();
             while let Ok(ev) = event_rx.recv() {
+                apply_event(&state_printer, &ev);
                 match &ev {
                     ControlEvent::ConnStatus(s) => conn = *s,
                     ControlEvent::CallStatus(cs) => call = cs.clone(),
