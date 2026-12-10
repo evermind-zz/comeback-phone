@@ -108,10 +108,10 @@ impl KxClient {
         Self { secret, public }
     }
 
-    pub fn shared_with(self, server_pub: [u8; KX_PUB_LEN]) -> [u8; KEY_LEN] {
-        self.secret
-            .diffie_hellman(&PublicKey::from(server_pub))
-            .to_bytes()
+    /// Returns `None` for a low-order server key (all-zero shared secret).
+    pub fn shared_with(self, server_pub: [u8; KX_PUB_LEN]) -> Option<[u8; KEY_LEN]> {
+        let shared = self.secret.diffie_hellman(&PublicKey::from(server_pub));
+        shared.was_contributory().then(|| shared.to_bytes())
     }
 }
 
@@ -443,7 +443,7 @@ mod tests {
         let server_secret = StaticSecret::from([7u8; KEY_LEN]);
         let server_pub = PublicKey::from(&server_secret).to_bytes();
 
-        let client_shared = client.shared_with(server_pub);
+        let client_shared = client.shared_with(server_pub).expect("contributory");
         let server_shared = server_secret
             .diffie_hellman(&PublicKey::from(client_pub))
             .to_bytes();

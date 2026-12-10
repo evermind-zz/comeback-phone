@@ -50,6 +50,18 @@ pub struct WavRecorder {
 impl WavRecorder {
     /// Create a new mono/stereo 16-bit WAV recorder.
     pub fn create(path: &Path, sample_rate: u32, channels: u16) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Call recordings are sensitive; do not inherit the umask.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
         let file = File::create(path)?;
         let mut w = BufWriter::new(file);
         write_header(&mut w, 0, sample_rate, channels, 16)?;

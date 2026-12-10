@@ -10,6 +10,7 @@ use crate::crypto::{
 use crate::protocol::{
     decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes,
     encode_tcp_audio_frame, from_json, to_json, CtrlMessage, MAX_CTRL_FRAME,
+    TCP_AUDIO_MAX_FRAME,
 };
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
@@ -22,7 +23,7 @@ use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
 use std::net::UdpSocket as StdUdpSocket;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_BUF: usize = 4096;
@@ -107,10 +108,9 @@ impl CtrlCrypto {
         };
         let msg = from_json(&json);
         if msg.is_none() {
-            tracing::debug!(
-                "net: control JSON decode failed: {}",
-                String::from_utf8_lossy(&json)
-            );
+            // Never log the payload: it can contain legacy session keys or
+            // peer identifiers, and a hostile peer can flood the log.
+            tracing::debug!("net: control JSON decode failed ({} bytes)", json.len());
         }
         msg
     }
@@ -150,6 +150,21 @@ async fn tcp_audio_read_frame(
             let out = frame.to_vec();
             buf.drain(..consumed);
             return Ok(Some(out));
+        }
+        if buf.len() >= 2 {
+            let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            if len == 0 || len > TCP_AUDIO_MAX_FRAME {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid TCP audio frame length",
+                ));
+            }
+        }
+        if buf.len() > TCP_AUDIO_MAX_FRAME * 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TCP audio receive buffer overflow",
+            ));
         }
         let mut tmp = [0u8; 1024];
         let n = rd.read(&mut tmp).await?;
@@ -467,7 +482,7 @@ pub async fn run(
                 (
                     st.config.server_host.clone(),
                     st.config.tcp_port,
-                    st.password.clone(),
+                    Zeroizing::new(st.password.clone()),
                     st.config.ctrl_tcp_aead,
                 )
             };
@@ -482,7 +497,7 @@ pub async fn run(
                     let token = format!("req-{}", attempt);
                     let auth_msg = CtrlMessage {
                         command: "auth".into(),
-                        params: serde_json::Value::String(password.clone()),
+                        params: serde_json::Value::String(password.to_string()),
                         token: Some(token.clone()),
                         ..Default::default()
                     };
@@ -527,8 +542,9 @@ pub async fn run(
                                 {
                                     // Verify the server knows the password before
                                     // trusting its ephemeral key.
-                                    if ct_eq(&kx_server_tag(&auth_key, &kx.public, &server_pub), &tag) {
-                                        let shared = kx.shared_with(server_pub);
+                                    if ct_eq(&kx_server_tag(&auth_key, &kx.public, &server_pub), &tag)
+                                        && let Some(shared) = kx.shared_with(server_pub)
+                                    {
                                         crypto.lock().install_session(sid, shared);
                                         if send_ctrl(&mut wr, &crypto, &auth_msg).await.is_ok() {
                                             auth_ok = matches!(
@@ -543,7 +559,7 @@ pub async fn run(
                                             );
                                         }
                                     } else {
-                                        tracing::warn!("net: server X25519 tag mismatch");
+                                        tracing::warn!("net: X25519 tag mismatch or invalid server key");
                                     }
                                 }
                             }

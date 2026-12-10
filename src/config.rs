@@ -216,15 +216,18 @@ pub fn store_password(password: &str) -> Result<(), keyring::Error> {
             }
             Ok(())
         }
-        Err(e) => {
+        Err(keyring::Error::NoEntry) => {
             // Fallback for environments without a running Secret Service daemon
             // (e.g. headless Linux). The file is user-readable-only (0600).
+            // Other errors (locked/denied) must not silently downgrade to a
+            // plaintext file.
             if let Some(p) = fallback_secret_path()
                 && write_fallback_file(&p, password) {
                     return Ok(());
                 }
-            Err(e)
+            Err(keyring::Error::NoEntry)
         }
+        Err(e) => Err(e),
     }
 }
 
