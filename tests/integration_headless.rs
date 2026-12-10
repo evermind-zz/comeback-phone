@@ -1,6 +1,6 @@
 use comeback_phone::control::{ControlCmd, ControlEvent};
 use comeback_phone::crypto::{encrypt_packet, decrypt_packet, ReplayWindow, SessionKeys};
-use comeback_phone::protocol::{decode_one, encode, CtrlMessage};
+use comeback_phone::protocol::{decode_one, encode, CtrlMessage, Frame};
 use comeback_phone::state::AppState;
 use comeback_phone::config::AppConfig;
 use std::sync::Arc;
@@ -18,7 +18,9 @@ async fn protocol_netstring_roundtrip() {
         ..Default::default()
     };
     let enc = encode(&m);
-    let (dec, consumed) = decode_one(&enc).unwrap();
+    let Frame::Complete(dec, consumed) = decode_one(&enc) else {
+        panic!("expected complete frame");
+    };
     assert_eq!(consumed, enc.len());
     assert_eq!(dec.command, "auth");
     assert_eq!(dec.token.as_deref(), Some("t1"));

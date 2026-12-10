@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct CtrlMessage {
     #[serde(default)]
     pub command: String,
@@ -84,25 +84,57 @@ pub fn encode_bytes(payload: &[u8]) -> Vec<u8> {
 /// Baresip fork so a peer cannot make either side buffer without limit.
 pub const MAX_CTRL_FRAME: usize = 1024 * 1024;
 
-/// Decode one netstring into its raw payload bytes.
-pub fn decode_one_bytes(buf: &[u8]) -> Option<(&[u8], usize)> {
-    let colon = buf.iter().position(|&b| b == b':')?;
-    let len_str = std::str::from_utf8(&buf[..colon]).ok()?;
-    let len: usize = len_str.parse().ok()?;
-    if len > MAX_CTRL_FRAME {
+/// Result of trying to decode one framed message from a byte stream.
+#[derive(Debug, PartialEq)]
+pub enum Frame<T> {
+    /// A complete frame and the number of bytes it occupies.
+    Complete(T, usize),
+    /// More bytes are needed.
+    Incomplete,
+    /// The stream is malformed and cannot resynchronise.
+    Invalid,
+}
+
+fn parse_len(len_str: &[u8]) -> Option<usize> {
+    // Netstring rules: at least one digit, no leading zero, digits only.
+    if len_str.is_empty() || (len_str[0] == b'0' && len_str.len() > 1) {
         return None;
     }
-    let total = colon
-        .checked_add(1)?
-        .checked_add(len)?
-        .checked_add(1)?; // digits, colon, payload, comma
+    let mut len = 0usize;
+    for &b in len_str {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        len = len.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(len)
+}
+
+/// Decode one netstring into its raw payload bytes.
+pub fn decode_one_bytes(buf: &[u8]) -> Frame<&[u8]> {
+    let Some(colon) = buf.iter().position(|&b| b == b':') else {
+        return Frame::Incomplete;
+    };
+    let Some(len) = parse_len(&buf[..colon]) else {
+        return Frame::Invalid;
+    };
+    if len > MAX_CTRL_FRAME {
+        return Frame::Invalid;
+    }
+    let Some(total) = colon
+        .checked_add(1)
+        .and_then(|v| v.checked_add(len))
+        .and_then(|v| v.checked_add(1))
+    else {
+        return Frame::Invalid;
+    };
     if buf.len() < total {
-        return None;
+        return Frame::Incomplete;
     }
     if buf[colon + 1 + len] != b',' {
-        return None;
+        return Frame::Invalid;
     }
-    Some((&buf[colon + 1..colon + 1 + len], total))
+    Frame::Complete(&buf[colon + 1..colon + 1 + len], total)
 }
 
 /// Length prefix for TCP audio frames: 2-byte big-endian frame length,
@@ -123,20 +155,19 @@ pub fn encode_tcp_audio_frame(frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Try to decode one length-prefixed TCP audio frame.
-/// Returns (frame, consumed bytes) if a complete frame is buffered.
-pub fn decode_one_tcp_audio_frame(buf: &[u8]) -> Option<(&[u8], usize)> {
+pub fn decode_one_tcp_audio_frame(buf: &[u8]) -> Frame<&[u8]> {
     if buf.len() < TCP_AUDIO_LEN_LEN {
-        return None;
+        return Frame::Incomplete;
     }
     let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
     if len == 0 || len > TCP_AUDIO_MAX_FRAME {
-        return None;
+        return Frame::Invalid;
     }
     let total = TCP_AUDIO_LEN_LEN + len;
     if buf.len() < total {
-        return None;
+        return Frame::Incomplete;
     }
-    Some((&buf[TCP_AUDIO_LEN_LEN..total], total))
+    Frame::Complete(&buf[TCP_AUDIO_LEN_LEN..total], total)
 }
 
 /// Encode a message as a netstring.
@@ -144,11 +175,16 @@ pub fn encode(msg: &CtrlMessage) -> Vec<u8> {
     encode_bytes(&to_json(msg))
 }
 
-/// Try to decode one netstring message from buf. Returns (msg, consumed bytes) if complete.
-pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
-    let (payload, consumed) = decode_one_bytes(buf)?;
-    let msg = from_json(payload)?;
-    Some((msg, consumed))
+/// Try to decode one netstring message from buf.
+pub fn decode_one(buf: &[u8]) -> Frame<CtrlMessage> {
+    match decode_one_bytes(buf) {
+        Frame::Complete(payload, consumed) => match from_json(payload) {
+            Some(msg) => Frame::Complete(msg, consumed),
+            None => Frame::Invalid,
+        },
+        Frame::Incomplete => Frame::Incomplete,
+        Frame::Invalid => Frame::Invalid,
+    }
 }
 
     #[test]
@@ -157,7 +193,9 @@ pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
         let enc = encode_tcp_audio_frame(&frame).unwrap();
         assert_eq!(enc.len(), 2 + 209);
         assert_eq!(&enc[..2], &[0x00, 0xD1]);
-        let (dec, consumed) = decode_one_tcp_audio_frame(&enc).unwrap();
+        let Frame::Complete(dec, consumed) = decode_one_tcp_audio_frame(&enc) else {
+            panic!("expected complete frame");
+        };
         assert_eq!(consumed, enc.len());
         assert_eq!(dec, &frame[..]);
     }
@@ -166,9 +204,9 @@ pub fn decode_one(buf: &[u8]) -> Option<(CtrlMessage, usize)> {
     fn tcp_audio_frame_partial_and_invalid() {
         let frame = vec![1u8; 100];
         let enc = encode_tcp_audio_frame(&frame).unwrap();
-        assert!(decode_one_tcp_audio_frame(&enc[..50]).is_none());
-        assert!(decode_one_tcp_audio_frame(&[0x00, 0x00, 0x01]).is_none());
-        assert!(decode_one_tcp_audio_frame(&[0x10, 0x00]).is_none());
+        assert_eq!(decode_one_tcp_audio_frame(&enc[..50]), Frame::Incomplete);
+        assert_eq!(decode_one_tcp_audio_frame(&[0x00, 0x00, 0x01]), Frame::Invalid);
+        assert_eq!(decode_one_tcp_audio_frame(&[0x10, 0x00]), Frame::Invalid);
         assert!(encode_tcp_audio_frame(&[]).is_none());
         assert!(encode_tcp_audio_frame(&vec![0u8; TCP_AUDIO_MAX_FRAME + 1]).is_none());
     }
@@ -181,7 +219,9 @@ mod tests {
     fn roundtrip() {
         let m = CtrlMessage::with_params("dial", serde_json::json!("123"));
         let enc = encode(&m);
-        let (dec, consumed) = decode_one(&enc).unwrap();
+        let Frame::Complete(dec, consumed) = decode_one(&enc) else {
+            panic!("expected complete frame");
+        };
         assert_eq!(consumed, enc.len());
         assert_eq!(dec.command, "dial");
     }
@@ -189,25 +229,27 @@ mod tests {
     #[test]
     fn oversized_and_overflowing_lengths_rejected() {
         // Above MAX_CTRL_FRAME.
-        assert!(decode_one_bytes(b"1048577:x").is_none());
+        assert_eq!(decode_one_bytes(b"1048577:x"), Frame::Invalid);
         // Would overflow the total size computation.
-        assert!(decode_one_bytes(b"18446744073709551615:").is_none());
+        assert_eq!(decode_one_bytes(b"18446744073709551615:"), Frame::Invalid);
         // Does not even fit in usize.
-        assert!(decode_one_bytes(b"999999999999999999999:").is_none());
+        assert_eq!(decode_one_bytes(b"999999999999999999999:"), Frame::Invalid);
+        // Netstring rules: no leading zeros.
+        assert_eq!(decode_one_bytes(b"05:hello,"), Frame::Invalid);
     }
 
     #[test]
     fn partial() {
         let m = CtrlMessage::new("auth");
         let enc = encode(&m);
-        assert!(decode_one(&enc[..enc.len() - 2]).is_none());
+        assert_eq!(decode_one(&enc[..enc.len() - 2]), Frame::Incomplete);
     }
 
     #[test]
     fn invalid() {
         let data = b"5:hello,"; // valid netstring but bad json
         // hello is not valid json object -> None
-        assert!(decode_one(data).is_none());
+        assert_eq!(decode_one(data), Frame::Invalid);
     }
 
     #[test]
@@ -216,9 +258,13 @@ mod tests {
         let b = encode(&CtrlMessage::new("b"));
         let mut buf = a.clone();
         buf.extend_from_slice(&b);
-        let (m1, c1) = decode_one(&buf).unwrap();
+        let Frame::Complete(m1, c1) = decode_one(&buf) else {
+            panic!("expected first frame");
+        };
         assert_eq!(m1.command, "a");
-        let (m2, _) = decode_one(&buf[c1..]).unwrap();
+        let Frame::Complete(m2, _) = decode_one(&buf[c1..]) else {
+            panic!("expected second frame");
+        };
         assert_eq!(m2.command, "b");
     }
 }

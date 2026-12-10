@@ -5,12 +5,12 @@ use crate::control::{ControlCmd, ControlEvent};
 use crate::crypto::{
     decrypt_frame, decrypt_packet, derive_all_keys, derive_kx_auth_key, encrypt_frame,
     encrypt_packet, kx_server_tag, KxClient, ReplayWindow, StrictSeq, SessionKeys,
-    AUDIO_PAYLOAD, KEY_LEN, KX_PUB_LEN, SESSION_ID_LEN,
+    AUDIO_PAYLOAD, KEY_LEN, KX_PUB_LEN, KX_TAG_LEN, SESSION_ID_LEN,
 };
 use crate::protocol::{
     decode_one_bytes, decode_one_tcp_audio_frame, encode, encode_bytes,
-    encode_tcp_audio_frame, from_json, to_json, CtrlMessage, MAX_CTRL_FRAME,
-    TCP_AUDIO_MAX_FRAME,
+    encode_tcp_audio_frame, from_json, to_json, CtrlMessage, Frame,
+    MAX_CTRL_FRAME, TCP_AUDIO_MAX_FRAME,
 };
 use crate::state::{CallStatus, SessionInfo, AppState};
 use parking_lot::Mutex as SyncMutex;
@@ -146,19 +146,19 @@ async fn tcp_audio_read_frame(
     buf: &mut Vec<u8>,
 ) -> std::io::Result<Option<Vec<u8>>> {
     loop {
-        if let Some((frame, consumed)) = decode_one_tcp_audio_frame(buf) {
-            let out = frame.to_vec();
-            buf.drain(..consumed);
-            return Ok(Some(out));
-        }
-        if buf.len() >= 2 {
-            let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-            if len == 0 || len > TCP_AUDIO_MAX_FRAME {
+        match decode_one_tcp_audio_frame(buf) {
+            Frame::Complete(frame, consumed) => {
+                let out = frame.to_vec();
+                buf.drain(..consumed);
+                return Ok(Some(out));
+            }
+            Frame::Invalid => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "invalid TCP audio frame length",
+                    "invalid TCP audio frame",
                 ));
             }
+            Frame::Incomplete => {}
         }
         if buf.len() > TCP_AUDIO_MAX_FRAME * 4 {
             return Err(std::io::Error::new(
@@ -182,13 +182,20 @@ async fn recv_ctrl<R: AsyncReadExt + Unpin>(
     crypto: &SyncMutex<CtrlCrypto>,
 ) -> Option<CtrlMessage> {
     loop {
-        if let Some((payload, consumed)) = decode_one_bytes(acc) {
-            let payload = payload.to_vec();
-            acc.drain(..consumed);
-            if let Some(msg) = crypto.lock().open(&payload) {
-                return Some(msg);
+        match decode_one_bytes(acc) {
+            Frame::Complete(payload, consumed) => {
+                let payload = payload.to_vec();
+                acc.drain(..consumed);
+                if let Some(msg) = crypto.lock().open(&payload) {
+                    return Some(msg);
+                }
+                continue;
             }
-            continue;
+            Frame::Invalid => {
+                tracing::debug!("net: invalid netstring");
+                return None;
+            }
+            Frame::Incomplete => {}
         }
         let mut tmp = [0u8; READ_BUF];
         let n = rd.read(&mut tmp).await.ok()?;
@@ -536,7 +543,7 @@ pub async fn run(
                                     .session_id
                                     .as_deref()
                                     .and_then(hex_fixed::<SESSION_ID_LEN>);
-                                let tag = resp.kx_tag.as_deref().and_then(hex_fixed::<32>);
+                                let tag = resp.kx_tag.as_deref().and_then(hex_fixed::<KX_TAG_LEN>);
                                 if let (Some(server_pub), Some(sid), Some(tag)) =
                                     (server_pub, sid, tag)
                                 {
@@ -625,8 +632,17 @@ pub async fn run(
                                             let _ = event_tx_tcp.send(ControlEvent::Log("tcp frame too large".into()));
                                             break;
                                         }
-                                        while let Some((payload, consumed)) = decode_one_bytes(&read_buf) {
-                                            let payload = payload.to_vec();
+                                        let mut bad_frame = false;
+                                        loop {
+                                            let decoded = decode_one_bytes(&read_buf);
+                                            let (payload, consumed) = match decoded {
+                                                Frame::Complete(p, n) => (p.to_vec(), n),
+                                                Frame::Invalid => {
+                                                    bad_frame = true;
+                                                    break;
+                                                }
+                                                Frame::Incomplete => break,
+                                            };
                                             read_buf.drain(..consumed);
                                             // Netstring framing stays untouched; only the payload
                                             // is decrypted when AEAD mode is active.
@@ -651,6 +667,10 @@ pub async fn run(
                                                 }
                                                 let _ = event_tx_tcp.send(ControlEvent::Log(format!("event: {:?}", msg.event_type)));
                                             }
+                                        }
+                                        if bad_frame {
+                                            let _ = event_tx_tcp.send(ControlEvent::Log("invalid control frame".into()));
+                                            break;
                                         }
                                     }
                                     Err(e) => {
