@@ -52,6 +52,21 @@ const NUMBER_FIELD_HINT: &str = "Number or SIP URI";
 const LOG_FONT_SIZE: f32 = 12.0;
 const LOG_MIN_HEIGHT: f32 = 80.0;
 const LOG_HEADER_HEIGHT: f32 = 34.0;
+const RECORDING_LABEL_SIZE: f32 = 14.0;
+
+const COLOR_SECTION_BG: Color32 = Color32::from_rgb(30, 41, 59);
+const COLOR_SECTION_BORDER: Color32 = Color32::from_rgb(53, 72, 95);
+const COLOR_SECTION_BORDER_HOVER: Color32 = Color32::from_rgb(71, 96, 125);
+const COLOR_SECTION_TEXT: Color32 = Color32::from_rgb(226, 232, 240);
+const COLOR_SECTION_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const COLOR_LOG_BG: Color32 = Color32::from_rgb(11, 18, 32);
+const SECTION_RADIUS: u8 = 12;
+const SECTION_PADDING_X: i8 = 10;
+const SECTION_PADDING_Y: i8 = 6;
+const SECTION_HEADER_HEIGHT: f32 = 44.0;
+const SECTION_TITLE_SIZE: f32 = 16.0;
+const SECTION_CHEVRON_SIZE: f32 = 18.0;
+const LOG_FRAME_PADDING: i8 = 10;
 
 const KEYPAD_KEYS: [(&str, &str); 12] = [
     ("1", ""),
@@ -84,7 +99,7 @@ fn transport_label(st: &AppState) -> &'static str {
     }
 }
 
-fn status_lines(st: &AppState) -> (String, String, Color32) {
+fn status_lines(st: &AppState) -> (String, String, Color32, Color32) {
     use CallStatus as C;
     use ConnStatus as N;
 
@@ -129,18 +144,22 @@ fn status_lines(st: &AppState) -> (String, String, Color32) {
         C::Error(error) => format!("Error: {error}"),
     };
 
-    let color = match (&st.conn_status, &st.call_status) {
-        (N::AuthFailed, _) | (_, C::Error(_)) => COLOR_ERROR,
-        (N::Disconnected, _) => Color32::GRAY,
-        (N::Connecting, _) => Color32::YELLOW,
-        (_, C::Incoming(_)) => COLOR_INCOMING,
-        (_, C::Outgoing) | (_, C::Connecting) => Color32::YELLOW,
-        (_, C::OnHold) => COLOR_WARNING,
-        (_, C::Ended) => Color32::GRAY,
-        _ => COLOR_OK,
+    let connection_color = match st.conn_status {
+        N::Disconnected => Color32::GRAY,
+        N::Connecting => Color32::YELLOW,
+        N::AuthFailed => COLOR_ERROR,
+        N::Connected => COLOR_OK,
+    };
+    let call_color = match &st.call_status {
+        C::Ready | C::Ended => Color32::GRAY,
+        C::Outgoing | C::Connecting => Color32::YELLOW,
+        C::Incoming(_) => COLOR_INCOMING,
+        C::Connected => COLOR_OK,
+        C::OnHold => COLOR_WARNING,
+        C::Error(_) => COLOR_ERROR,
     };
 
-    (connection.0, call, color)
+    (connection.0, call, connection_color, call_color)
 }
 
 fn level_meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
@@ -166,6 +185,82 @@ fn level_meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
             color,
         );
     }
+}
+
+fn section_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: bool,
+    add_trailing: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let full_width = ui.available_width();
+    let inner_width = (full_width - 2.0 * SECTION_PADDING_X as f32).max(0.0);
+    let frame = egui::Frame::new()
+        .fill(COLOR_SECTION_BG)
+        .stroke(egui::Stroke::new(1.0, COLOR_SECTION_BORDER))
+        .corner_radius(egui::CornerRadius::same(SECTION_RADIUS))
+        .inner_margin(egui::Margin::symmetric(
+            SECTION_PADDING_X,
+            SECTION_PADDING_Y,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.set_height((SECTION_HEADER_HEIGHT - 2.0 * SECTION_PADDING_Y as f32).max(0.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(SECTION_TITLE_SIZE)
+                        .strong()
+                        .color(COLOR_SECTION_TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let chevron = if open { "▾" } else { "▸" };
+                    ui.label(
+                        egui::RichText::new(chevron)
+                            .size(SECTION_CHEVRON_SIZE)
+                            .color(COLOR_SECTION_MUTED),
+                    );
+                    // Right-to-left layout: add trailing items from
+                    // right to left so they read naturally on screen.
+                    add_trailing(ui);
+                });
+            });
+        });
+    let response = frame
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            egui::CornerRadius::same(SECTION_RADIUS),
+            egui::Stroke::new(1.0, COLOR_SECTION_BORDER_HOVER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.clicked()
+}
+
+fn section_body<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let full_width = ui.available_width();
+    let inner_width = (full_width - 2.0 * SECTION_PADDING_X as f32).max(0.0);
+    egui::Frame::new()
+        .fill(COLOR_SECTION_BG)
+        .stroke(egui::Stroke::new(1.0, COLOR_SECTION_BORDER))
+        .corner_radius(egui::CornerRadius::same(SECTION_RADIUS))
+        .inner_margin(egui::Margin::symmetric(
+            SECTION_PADDING_X,
+            SECTION_PADDING_Y,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(ui.available_width());
+                add_contents(ui)
+            })
+            .inner
+        })
+        .inner
 }
 
 fn keypad_key(
@@ -240,6 +335,14 @@ fn noise_level_label(strength: f32) -> &'static str {
     }
 }
 
+fn should_auto_open_connection_section(previous: Option<ConnStatus>, current: ConnStatus) -> bool {
+    match current {
+        ConnStatus::AuthFailed => previous != Some(ConnStatus::AuthFailed),
+        ConnStatus::Disconnected => previous == Some(ConnStatus::Connecting),
+        ConnStatus::Connecting | ConnStatus::Connected => false,
+    }
+}
+
 pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
     let mut toggle_record = false;
     let mut persist_requested = false;
@@ -267,7 +370,12 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         let settings_dirty = settings_draft != crate::app::SettingsDraft::from_state(&st);
         let audio_running = st.audio_running || app.audio_handles.is_some() || app.audio_start_pending();
 
-        let (connection_line, call_line, status_color) = status_lines(&st);
+        let previous_conn_status = app.last_conn_status.replace(st.conn_status);
+        if should_auto_open_connection_section(previous_conn_status, st.conn_status) {
+            app.connection_section_open = true;
+        }
+
+        let (connection_line, call_line, connection_color, call_color) = status_lines(&st);
         let available_width = ui.available_width();
         let content_width = (available_width - CONTENT_HORIZONTAL_MARGIN * 2.0)
             .clamp(0.0, CONTENT_MAX_WIDTH);
@@ -275,26 +383,27 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.set_width(content_width);
         egui::Frame::group(ui.style())
-            .fill(status_color.gamma_multiply(0.18))
+            .fill(connection_color.gamma_multiply(0.18))
+            .stroke(egui::Stroke::new(1.0, connection_color.gamma_multiply(0.7)))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_width((status_width - STATUS_PANEL_MARGIN * 2.0).max(0.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("●")
-                            .color(status_color)
+                            .color(connection_color)
                             .size(STATUS_TITLE_SIZE),
                     );
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(connection_line)
-                                .color(status_color)
+                                .color(connection_color)
                                 .size(STATUS_TITLE_SIZE)
                                 .strong(),
                         );
                         ui.label(
                             egui::RichText::new(call_line)
-                                .color(Color32::GRAY)
+                                .color(call_color)
                                 .size(STATUS_DETAIL_SIZE),
                         );
                     });
@@ -364,10 +473,10 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         }
 
         // --- Keypad ---------------------------------------------------------
-        let key_width =
-            ((viewport_width - CONTENT_HORIZONTAL_MARGIN * 2.0 - KEYPAD_SPACING_X * 2.0)
-                / 3.0)
-                .max(KEYPAD_MIN_WIDTH);
+        // `viewport_width` is already the inset content column, so row
+        // widths must not subtract CONTENT_HORIZONTAL_MARGIN again.
+        let key_width = ((viewport_width - KEYPAD_SPACING_X * 2.0) / 3.0)
+            .max(KEYPAD_MIN_WIDTH);
         egui::Grid::new("keypad")
             .num_columns(3)
             .spacing([KEYPAD_SPACING_X, KEYPAD_SPACING_Y])
@@ -405,8 +514,8 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         let can_hangup = st.can_hangup();
         let is_incoming = st.is_incoming_call();
         let is_on_hold = st.is_on_hold();
-        let btn_w =
-            (viewport_width - CONTENT_HORIZONTAL_MARGIN * 2.0 - KEYPAD_SPACING_X) / 2.0;
+        let button_spacing = ui.spacing().item_spacing.x;
+        let btn_w = (viewport_width - button_spacing) / 2.0;
 
         ui.horizontal(|ui| {
             if is_incoming {
@@ -469,10 +578,8 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
 
         // --- Secondary call controls --------------------------------------
         let muted = st.mute.load(std::sync::atomic::Ordering::Relaxed);
-        let secondary_btn_w = (viewport_width
-            - CONTENT_HORIZONTAL_MARGIN * 2.0
-            - KEYPAD_SPACING_X * 2.0)
-            / 3.0;
+        let secondary_btn_w =
+            (viewport_width - button_spacing * 2.0) / 3.0;
         ui.horizontal(|ui| {
             if is_on_hold {
                 if ui
@@ -538,26 +645,37 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         if let Some(label) = &app.last_rec_dir
             && (app.recording || record_start_pending)
         {
-            ui.small(format!("Recording: {label}"));
+            ui.scope(|ui| {
+                ui.spacing_mut().scroll.floating = false;
+                egui::ScrollArea::horizontal()
+                    .id_salt("recording_path")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("Recording: {label}"))
+                                        .font(egui::FontId::monospace(RECORDING_LABEL_SIZE))
+                                        .color(Color32::LIGHT_GRAY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        });
+                    });
+            });
         }
 
         ui.separator();
 
         // --- Audio ----------------------------------------------------------
-        ui.horizontal(|ui| {
-            let label = if app.audio_section_open {
-                "▾ Audio"
-            } else {
-                "▸ Audio"
-            };
-            if ui.button(label).clicked() {
-                app.audio_section_open = !app.audio_section_open;
-            }
-            ui.label("Mic:");
-            level_meter(ui, st.mic_level, COLOR_METER_MIC);
-            ui.label("Spk:");
+        if section_header(ui, "Audio", app.audio_section_open, |ui| {
             level_meter(ui, st.spk_level, COLOR_METER_SPK);
-        });
+            ui.label("Spk:");
+            level_meter(ui, st.mic_level, COLOR_METER_MIC);
+            ui.label("Mic:");
+        }) {
+            app.audio_section_open = !app.audio_section_open;
+        }
 
         // Volume sliders stay available even when DSP details are collapsed.
         ui.horizontal(|ui| {
@@ -588,59 +706,61 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         });
 
         if app.audio_section_open {
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut st.config.noise_cancel, "Noise cancel")
-                    .changed()
-                {
-                    app.audio_controls.set_noise_cancel(st.config.noise_cancel);
-                    persist_requested = true;
-                }
-                ui.add_enabled_ui(st.config.noise_cancel, |ui| {
+            section_body(ui, |ui| {
+                ui.horizontal(|ui| {
                     if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut st.config.noise_strength,
-                                NOISE_STRENGTH_MIN..=NOISE_STRENGTH_MAX,
-                            )
-                            .show_value(false),
-                        )
+                        .checkbox(&mut st.config.noise_cancel, "Noise cancel")
                         .changed()
                     {
-                        app.audio_controls.set_noise_strength(st.config.noise_strength);
+                        app.audio_controls.set_noise_cancel(st.config.noise_cancel);
                         persist_requested = true;
                     }
-                    ui.label(format!(
-                        "{} ({:.0}%)",
-                        noise_level_label(st.config.noise_strength),
-                        st.config.noise_strength * 100.0
-                    ));
+                    ui.add_enabled_ui(st.config.noise_cancel, |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut st.config.noise_strength,
+                                    NOISE_STRENGTH_MIN..=NOISE_STRENGTH_MAX,
+                                )
+                                .show_value(false),
+                            )
+                            .changed()
+                        {
+                            app.audio_controls.set_noise_strength(st.config.noise_strength);
+                            persist_requested = true;
+                        }
+                        ui.label(format!(
+                            "{} ({:.0}%)",
+                            noise_level_label(st.config.noise_strength),
+                            st.config.noise_strength * 100.0
+                        ));
+                    });
                 });
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut st.config.echo_cancel, "Echo cancel")
-                    .changed()
-                {
-                    app.audio_controls.set_echo_cancel(st.config.echo_cancel);
-                    persist_requested = true;
-                }
-                if ui
-                    .checkbox(&mut st.config.agc, "AGC")
-                    .on_hover_text("Automatic gain control (WebRTC AGC2)")
-                    .changed()
-                {
-                    app.audio_controls.set_agc(st.config.agc);
-                    persist_requested = true;
-                }
-                if ui
-                    .checkbox(&mut st.config.silence_gate, "Silence gate")
-                    .on_hover_text("Suppress background noise between words (WebRTC VAD)")
-                    .changed()
-                {
-                    app.audio_controls.set_silence_gate(st.config.silence_gate);
-                    persist_requested = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut st.config.echo_cancel, "Echo cancel")
+                        .changed()
+                    {
+                        app.audio_controls.set_echo_cancel(st.config.echo_cancel);
+                        persist_requested = true;
+                    }
+                    if ui
+                        .checkbox(&mut st.config.agc, "AGC")
+                        .on_hover_text("Automatic gain control (WebRTC AGC2)")
+                        .changed()
+                    {
+                        app.audio_controls.set_agc(st.config.agc);
+                        persist_requested = true;
+                    }
+                    if ui
+                        .checkbox(&mut st.config.silence_gate, "Silence gate")
+                        .on_hover_text("Suppress background noise between words (WebRTC VAD)")
+                        .changed()
+                    {
+                        app.audio_controls.set_silence_gate(st.config.silence_gate);
+                        persist_requested = true;
+                    }
+                });
             });
         }
 
@@ -650,12 +770,16 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
             .settings_draft
             .take()
             .unwrap_or_else(|| crate::app::SettingsDraft::from_state(&st));
-        egui::CollapsingHeader::new("Connection & settings")
-            .default_open(matches!(
-                st.conn_status,
-                ConnStatus::Disconnected | ConnStatus::AuthFailed
-            ))
-            .show(ui, |ui| {
+        if section_header(
+            ui,
+            "Connection & settings",
+            app.connection_section_open,
+            |_| {},
+        ) {
+            app.connection_section_open = !app.connection_section_open;
+        }
+        if app.connection_section_open {
+            section_body(ui, |ui| {
                 let draft = &mut draft_owner;
 
                 ui.horizontal(|ui| {
@@ -805,6 +929,7 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                     }
                 });
             });
+        }
         app.show_password = show_password;
         if reset_draft {
             app.settings_draft = None;
@@ -815,29 +940,56 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         ui.separator();
 
         // --- Logs ------------------------------------------------------------
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Logs").strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear").clicked() {
-                    st.logs.clear();
-                }
-                if ui.button("Copy").clicked() {
-                    ctx.copy_text(st.logs.join("\n"));
-                }
-            });
-        });
-        let log_height = (ui.available_height() - LOG_HEADER_HEIGHT).max(LOG_MIN_HEIGHT);
-        egui::ScrollArea::vertical()
-            .max_height(log_height)
-            .stick_to_bottom(true)
+        let logs_width = ui.available_width();
+        let logs_inner_width = (logs_width - 2.0 * LOG_FRAME_PADDING as f32).max(0.0);
+        egui::Frame::new()
+            .fill(COLOR_LOG_BG)
+            .stroke(egui::Stroke::new(1.0, COLOR_SECTION_BORDER))
+            .corner_radius(egui::CornerRadius::same(SECTION_RADIUS))
+            .inner_margin(egui::Margin::same(LOG_FRAME_PADDING))
             .show(ui, |ui| {
-                for line in &st.logs {
+                ui.set_width(logs_inner_width);
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(line)
-                            .font(egui::FontId::monospace(LOG_FONT_SIZE))
-                            .size(LOG_FONT_SIZE),
+                        egui::RichText::new("Logs")
+                            .size(SECTION_TITLE_SIZE)
+                            .strong()
+                            .color(COLOR_SECTION_TEXT),
                     );
-                }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.button("Clear").clicked() {
+                                st.logs.clear();
+                            }
+                            if ui.button("Copy").clicked() {
+                                ctx.copy_text(st.logs.join("\n"));
+                            }
+                        },
+                    );
+                });
+                let log_height =
+                    (ui.available_height() - LOG_HEADER_HEIGHT).max(LOG_MIN_HEIGHT);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(log_height)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_min_height(LOG_MIN_HEIGHT);
+                        ui.with_layout(
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(ui.available_width());
+                                for line in &st.logs {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .font(egui::FontId::monospace(LOG_FONT_SIZE))
+                                            .size(LOG_FONT_SIZE),
+                                    );
+                                }
+                            },
+                        );
+                    });
             });
 
         // Keyboard shortcuts are scoped to the number field / non-text UI.
@@ -894,10 +1046,50 @@ mod tests {
         st.config.server_host = "fritz.box".to_string();
         st.conn_status = ConnStatus::Connected;
         st.call_status = CallStatus::Incoming("**612".to_string());
-        let (connection, call, color) = status_lines(&st);
+        let (connection, call, connection_color, call_color) = status_lines(&st);
         assert!(connection.contains("fritz.box:4444"));
         assert!(connection.contains("UDP audio"));
         assert_eq!(call, "Incoming from **612");
-        assert_eq!(color, COLOR_INCOMING);
+        assert_eq!(connection_color, COLOR_OK);
+        assert_eq!(call_color, COLOR_INCOMING);
+    }
+
+    #[test]
+    fn connection_section_opens_only_after_a_failure_transition() {
+        use ConnStatus::{AuthFailed, Connected, Connecting, Disconnected};
+
+        assert!(!should_auto_open_connection_section(None, Disconnected));
+        assert!(!should_auto_open_connection_section(
+            Some(Connected),
+            Disconnected
+        ));
+        assert!(should_auto_open_connection_section(
+            Some(Connecting),
+            Disconnected
+        ));
+        assert!(should_auto_open_connection_section(None, AuthFailed));
+        assert!(!should_auto_open_connection_section(
+            Some(AuthFailed),
+            AuthFailed
+        ));
+        assert!(should_auto_open_connection_section(
+            Some(Connecting),
+            AuthFailed
+        ));
+    }
+
+    #[test]
+    fn connection_stays_green_after_call_ends() {
+        let mut st = AppState::new(crate::config::AppConfig::default());
+        st.conn_status = ConnStatus::Connected;
+        st.call_status = CallStatus::Ended;
+        let (_, _, connection_color, call_color) = status_lines(&st);
+        assert_eq!(connection_color, COLOR_OK);
+        assert_eq!(call_color, Color32::GRAY);
+
+        st.call_status = CallStatus::Error("boom".to_string());
+        let (_, _, connection_color, call_color) = status_lines(&st);
+        assert_eq!(connection_color, COLOR_OK);
+        assert_eq!(call_color, COLOR_ERROR);
     }
 }
