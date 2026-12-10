@@ -5,6 +5,7 @@ use crate::codec;
 use crate::denoise::NoiseSuppressor;
 use crate::recorder::{self, SharedRecorder};
 use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::Sample;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -340,7 +341,295 @@ impl OutputResampler {
     }
 }
 
-/// Start audio. Mic PCMA frames (160 bytes) are sent on `mic_tx`. Incoming PCMA frames
+/// Callback-owned microphone pipeline. Every buffer is allocated once in
+/// `new()` and reused; `process()` never allocates.
+struct MicPipeline {
+    in_channels: usize,
+    controls: AudioControls,
+    resampler: CallbackResampler,
+    denoiser: NoiseSuppressor,
+    accum: Vec<f32>,
+    mono_buf: Vec<f32>,
+    resampled_buf: Vec<f32>,
+    cleaned_buf: Vec<f32>,
+    spk_rec_local: VecDeque<i16>,
+    spk_rec_rx: crossbeam_channel::Receiver<Vec<i16>>,
+    render_rx: crossbeam_channel::Receiver<Vec<f32>>,
+    pcma_tx: crossbeam_channel::Sender<[u8; FRAME_SAMPLES]>,
+    rec_tx: crossbeam_channel::Sender<(RecTarget, [i16; FRAME_SAMPLES])>,
+    max_in_frames: usize,
+}
+
+impl MicPipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        in_rate: u32,
+        in_channels: usize,
+        max_in_frames: usize,
+        controls: AudioControls,
+        spk_rec_rx: crossbeam_channel::Receiver<Vec<i16>>,
+        render_rx: crossbeam_channel::Receiver<Vec<f32>>,
+        pcma_tx: crossbeam_channel::Sender<[u8; FRAME_SAMPLES]>,
+        rec_tx: crossbeam_channel::Sender<(RecTarget, [i16; FRAME_SAMPLES])>,
+    ) -> Self {
+        let max_resampled = ((max_in_frames as f64 * AUDIO_RATE as f64
+            / in_rate.max(1) as f64)
+            .ceil() as usize)
+            + RESAMPLER_SLACK;
+        let mut mono_buf = Vec::with_capacity(max_in_frames);
+        let mut resampled_buf = Vec::with_capacity(max_resampled);
+        let mut cleaned_buf = Vec::with_capacity(max_resampled);
+        let mut accum = Vec::with_capacity(max_resampled + FRAME_SAMPLES);
+        mono_buf.resize(max_in_frames, 0.0);
+        resampled_buf.resize(max_resampled, 0.0);
+        cleaned_buf.resize(max_resampled, 0.0);
+        accum.resize(max_resampled + FRAME_SAMPLES, 0.0);
+        for v in [&mono_buf, &resampled_buf, &cleaned_buf, &accum] {
+            lock_vec(v);
+        }
+        mono_buf.clear();
+        cleaned_buf.clear();
+        accum.clear();
+
+        let mut denoiser = NoiseSuppressor::new();
+        // Prime the DSP state so its internal buffers are faulted in too.
+        let _ = denoiser.process(
+            &[0.0f32; FRAME_SAMPLES],
+            true,
+            crate::config::DEFAULT_NOISE_STRENGTH,
+            true,
+            true,
+            true,
+        );
+
+        let mut spk_rec_local = VecDeque::with_capacity(QUEUE_CAPACITY);
+        spk_rec_local.extend(std::iter::repeat_n(0i16, QUEUE_CAPACITY));
+        {
+            let (a, b) = spk_rec_local.as_slices();
+            lock_pages(a.as_ptr(), std::mem::size_of_val(a));
+            lock_pages(b.as_ptr(), std::mem::size_of_val(b));
+        }
+        spk_rec_local.clear();
+
+        Self {
+            in_channels: in_channels.max(1),
+            controls,
+            resampler: CallbackResampler::new(in_rate, AUDIO_RATE),
+            denoiser,
+            accum,
+            mono_buf,
+            resampled_buf,
+            cleaned_buf,
+            spk_rec_local,
+            spk_rec_rx,
+            render_rx,
+            pcma_tx,
+            rec_tx,
+            max_in_frames,
+        }
+    }
+
+    fn process(&mut self, data: &[f32]) {
+        // Feed pending far-end frames to the AEC reference, in order.
+        while let Ok(render) = self.render_rx.try_recv() {
+            self.denoiser.feed_render(&render);
+        }
+
+        let muted = self.controls.mute.load(Ordering::Relaxed);
+        let gain = if muted { 0.0 } else { self.controls.mic_volume() };
+
+        // Downmix to mono + apply gain, reusing the scratch buffer.
+        self.mono_buf.clear();
+        let mut peak = 0.0f32;
+        for ch in data.chunks(self.in_channels) {
+            let sum: f32 = ch.iter().sum();
+            let s = (sum / self.in_channels as f32 * gain).clamp(-1.0, 1.0);
+            peak = peak.max(s.abs());
+            self.mono_buf.push(s);
+        }
+        self.controls.mic_level.store(peak.to_bits(), Ordering::Relaxed);
+
+        // Resample to AUDIO_RATE into the preallocated scratch buffer. The
+        // buffer was sized from the device's maximum callback, so this never
+        // needs to grow (and never allocates) here.
+        let out_len = self.resampler.process(&self.mono_buf, &mut self.resampled_buf);
+        let resampled = &self.resampled_buf[..out_len];
+
+        // Optional WebRTC stages; each can be toggled independently.
+        let noise = self.controls.noise_cancel();
+        let echo = self.controls.echo_cancel();
+        let agc = self.controls.agc();
+        let gate = self.controls.silence_gate();
+        if noise || echo || agc || gate {
+            let strength = self.controls.noise_strength();
+            self.denoiser.process_into(
+                resampled,
+                noise,
+                strength,
+                echo,
+                agc,
+                gate,
+                &mut self.cleaned_buf,
+            );
+            self.accum.extend_from_slice(&self.cleaned_buf);
+        } else {
+            self.accum.extend_from_slice(resampled);
+        }
+
+        // Drain the speaker-recording copy produced since the last callback.
+        while let Ok(chunk) = self.spk_rec_rx.try_recv() {
+            if self.spk_rec_local.len() + chunk.len() <= QUEUE_CAPACITY {
+                self.spk_rec_local.extend(chunk);
+            }
+        }
+        while self.spk_rec_local.len() > PLAYBACK_MAX_SAMPLES {
+            self.spk_rec_local.pop_front();
+        }
+
+        while self.accum.len() >= FRAME_SAMPLES {
+            let mut frame = [0.0f32; FRAME_SAMPLES];
+            for (dst, src) in frame.iter_mut().zip(self.accum.drain(..FRAME_SAMPLES)) {
+                *dst = src;
+            }
+            let mut pcm = [0i16; FRAME_SAMPLES];
+            for (i, s) in frame.iter().enumerate() {
+                let v = (s * 32767.0).clamp(-32768.0, 32767.0);
+                pcm[i] = v as i16;
+            }
+            let mut spk_pcm = [0i16; FRAME_SAMPLES];
+            for s in spk_pcm.iter_mut() {
+                *s = self.spk_rec_local.pop_front().unwrap_or(0);
+            }
+            let mut mix = [0i16; FRAME_SAMPLES];
+            for i in 0..FRAME_SAMPLES {
+                let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
+                mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+            // Never block the callback: drop on a full queue.
+            let _ = self.rec_tx.try_send((RecTarget::Mic, pcm));
+            let _ = self.rec_tx.try_send((RecTarget::Spk, spk_pcm));
+            let _ = self.rec_tx.try_send((RecTarget::Mix, mix));
+
+            let mut alaw = [0u8; FRAME_SAMPLES];
+            codec::encode_pcm_to_alaw(&pcm, &mut alaw);
+            let _ = self.pcma_tx.try_send(alaw);
+        }
+
+        let _ = self.max_in_frames;
+    }
+}
+
+/// Callback-owned speaker pipeline; `fill()` never allocates.
+struct SpeakerPipeline {
+    out_channels: usize,
+    controls: AudioControls,
+    resampler: OutputResampler,
+    q: VecDeque<f32>,
+    spk_q_rx: crossbeam_channel::Receiver<Vec<f32>>,
+}
+
+impl SpeakerPipeline {
+    fn new(out_rate: u32, out_channels: usize, controls: AudioControls,
+           spk_q_rx: crossbeam_channel::Receiver<Vec<f32>>) -> Self {
+        let mut q = VecDeque::with_capacity(QUEUE_CAPACITY);
+        q.extend(std::iter::repeat_n(0.0f32, QUEUE_CAPACITY));
+        {
+            let (a, b) = q.as_slices();
+            lock_pages(a.as_ptr(), std::mem::size_of_val(a));
+            lock_pages(b.as_ptr(), std::mem::size_of_val(b));
+        }
+        q.clear();
+        Self {
+            out_channels: out_channels.max(1),
+            controls,
+            resampler: OutputResampler::new(out_rate),
+            q,
+            spk_q_rx,
+        }
+    }
+
+    fn fill(&mut self, out: &mut [f32]) {
+        while let Ok(chunk) = self.spk_q_rx.try_recv() {
+            if self.q.len() + chunk.len() <= QUEUE_CAPACITY {
+                self.q.extend(chunk);
+            }
+        }
+        while self.q.len() > PLAYBACK_MAX_SAMPLES {
+            self.q.pop_front();
+        }
+        let gain = self.controls.spk_volume();
+        let mut peak = 0.0f32;
+        for frame in out.chunks_mut(self.out_channels) {
+            let s = (self.resampler.next_sample(&mut self.q) * gain).clamp(-1.0, 1.0);
+            peak = peak.max(s.abs());
+            for sample in frame.iter_mut() {
+                *sample = s;
+            }
+        }
+        self.controls.spk_level.store(peak.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn build_input_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut pipeline: MicPipeline,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: cpal::SizedSample + 'static,
+    f32: cpal::FromSample<T>,
+{
+    let mut converted: Vec<f32> =
+        Vec::with_capacity(pipeline.max_in_frames * pipeline.in_channels + RESAMPLER_SLACK);
+    let capacity = converted.capacity();
+    device
+        .build_input_stream::<T, _, _>(
+            config,
+            move |data: &[T], _| {
+                let n = data.len().min(capacity);
+                converted.clear();
+                converted.extend(data[..n].iter().map(|&s| f32::from_sample(s)));
+                pipeline.process(&converted);
+            },
+            |e| tracing::error!("input stream error: {}", e),
+            None,
+        )
+        .map_err(|e| AudioError::Stream(e.to_string()))
+}
+
+fn build_output_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut pipeline: SpeakerPipeline,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
+{
+    let mut converted: Vec<f32> = Vec::with_capacity(
+        (pipeline.out_channels * AUDIO_RATE as usize / 10) + RESAMPLER_SLACK,
+    );
+    let capacity = converted.capacity();
+    device
+        .build_output_stream::<T, _, _>(
+            config,
+            move |data: &mut [T], _| {
+                let n = data.len().min(capacity);
+                converted.resize(n, 0.0);
+                pipeline.fill(&mut converted);
+                for (dst, src) in data[..n].iter_mut().zip(converted.iter()) {
+                    *dst = T::from_sample(*src);
+                }
+                for dst in &mut data[n..] {
+                    *dst = T::from_sample(0.0);
+                }
+            },
+            |e| tracing::error!("output stream error: {}", e),
+            None,
+        )
+        .map_err(|e| AudioError::Stream(e.to_string()))
+}
+
+/// Start audio. Mic PCMA frames are sent on `mic_tx`. Incoming PCMA frames
 /// are received on `spk_rx` and played.
 pub fn start(
     mic_name: Option<&str>,
@@ -363,8 +652,10 @@ pub fn start(
     let in_cfg = in_dev
         .default_input_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    let in_format = in_cfg.sample_format();
     let in_rate = in_cfg.sample_rate();
     let in_channels = in_cfg.channels() as usize;
+    let in_stream_cfg = in_cfg.config();
 
     // Output device
     let out_dev = match spk_name.filter(|s| !s.is_empty()) {
@@ -378,37 +669,28 @@ pub fn start(
     let out_cfg = out_dev
         .default_output_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    let out_format = out_cfg.sample_format();
     let out_rate = out_cfg.sample_rate();
     let out_channels = out_cfg.channels() as usize;
+    let out_stream_cfg = out_cfg.config();
 
-    // Precompute the largest callback the device can hand us, so every
-    // real-time buffer is allocated once and never grows inside the callback.
+    // Size every real-time buffer from the device's maximum callback size.
     let max_in_frames = match in_cfg.buffer_size() {
         cpal::SupportedBufferSize::Range { max, .. } => *max as usize,
         cpal::SupportedBufferSize::Unknown => (in_rate / 10) as usize, // 100 ms
     }
     .max((in_rate / 50) as usize); // at least one 20 ms period
-    let max_resampled = ((max_in_frames as f64 * AUDIO_RATE as f64 / in_rate.max(1) as f64).ceil()
-        as usize)
-        + 16;
 
-    // Channel for PCMA frames from mic callback to network thread
-    let (pcma_tx, pcma_rx): (
-        crossbeam_channel::Sender<[u8; FRAME_SAMPLES]>,
-        crossbeam_channel::Receiver<[u8; FRAME_SAMPLES]>,
-    ) = crossbeam_channel::bounded(MIC_FRAME_CHANNEL_CAPACITY);
-
-    // Speaker audio and its recording copy flow through lock-free channels;
-    // the audio callbacks own the queues and never take a mutex.
+    let (pcma_tx, pcma_rx) = crossbeam_channel::bounded::<[u8; FRAME_SAMPLES]>(
+        MIC_FRAME_CHANNEL_CAPACITY,
+    );
     let (spk_q_tx, spk_q_rx) = crossbeam_channel::bounded::<Vec<f32>>(32);
     let (spk_rec_tx, spk_rec_rx) = crossbeam_channel::bounded::<Vec<i16>>(32);
-    // AEC render reference: fed by the speaker thread, consumed in order by
-    // the mic callback (which owns the denoiser).
     let (render_tx, render_rx) = crossbeam_channel::bounded::<Vec<f32>>(16);
 
-    // Recording writes are blocking file I/O; keep them out of the audio
-    // callback by handing samples to a writer thread.
-    let (rec_tx, rec_rx) = crossbeam_channel::bounded::<(RecTarget, [i16; FRAME_SAMPLES])>(RECORDER_CHANNEL_CAPACITY);
+    // Recording writes are blocking file I/O; keep them out of the callback.
+    let (rec_tx, rec_rx) =
+        crossbeam_channel::bounded::<(RecTarget, [i16; FRAME_SAMPLES])>(RECORDER_CHANNEL_CAPACITY);
     {
         let rec_controls = controls.clone();
         std::thread::spawn(move || {
@@ -427,168 +709,69 @@ pub fn start(
         });
     }
 
-    // Callback-local state: owned by the audio callback, no locks needed.
-    let mut resampler = CallbackResampler::new(in_rate, AUDIO_RATE);
-    let mut accum: Vec<f32> = Vec::with_capacity(max_resampled + FRAME_SAMPLES);
-    let mut cleaned_buf: Vec<f32> = Vec::with_capacity(max_resampled);
-    let mut mono_buf: Vec<f32> = Vec::with_capacity(max_in_frames);
-    let mut resampled_buf: Vec<f32> = Vec::with_capacity(max_resampled);
+    let mic_pipeline = MicPipeline::new(
+        in_rate,
+        in_channels,
+        max_in_frames,
+        controls.clone(),
+        spk_rec_rx,
+        render_rx,
+        pcma_tx,
+        rec_tx,
+    );
+    let speaker_pipeline = SpeakerPipeline::new(out_rate, out_channels, controls.clone(), spk_q_rx);
 
-    // Touch every page now, then lock it, so the callbacks cannot fault.
-    mono_buf.resize(max_in_frames, 0.0);
-    resampled_buf.resize(max_resampled, 0.0);
-    cleaned_buf.resize(max_resampled, 0.0);
-    accum.resize(max_resampled + FRAME_SAMPLES, 0.0);
-    for v in [&mono_buf, &resampled_buf, &cleaned_buf, &accum] {
-        lock_vec(v);
-    }
-    mono_buf.clear();
-    cleaned_buf.clear();
-    accum.clear();
-    let mut denoiser = NoiseSuppressor::new();
-    // Prime the DSP state so its internal buffers are warm too.
-    let _ = denoiser.process(&[0.0f32; FRAME_SAMPLES], true, crate::config::DEFAULT_NOISE_STRENGTH, true, true, true);
-    let mut spk_rec_local: VecDeque<i16> = VecDeque::with_capacity(QUEUE_CAPACITY);
-    spk_rec_local.extend(std::iter::repeat_n(0i16, QUEUE_CAPACITY));
-    {
-        let (a, b) = spk_rec_local.as_slices();
-        lock_pages(a.as_ptr(), std::mem::size_of_val(a));
-        lock_pages(b.as_ptr(), std::mem::size_of_val(b));
-    }
-    spk_rec_local.clear();
-
-    let mic_controls = controls.clone();
-    let in_stream = in_dev
-        .build_input_stream(
-            in_cfg.config(),
-            move |data: &[f32], _| {
-                let muted = mic_controls.mute.load(Ordering::Relaxed);
-                let gain = if muted { 0.0 } else { mic_controls.mic_volume() };
-
-                // Downmix to mono + apply gain (reusing the scratch buffer)
-                mono_buf.clear();
-                let mut peak = 0.0f32;
-                for ch in data.chunks(in_channels.max(1)) {
-                    let sum: f32 = ch.iter().sum();
-                    let s = (sum / in_channels.max(1) as f32 * gain).clamp(-1.0, 1.0);
-                    peak = peak.max(s.abs());
-                    mono_buf.push(s);
-                }
-                mic_controls.mic_level.store(peak.to_bits(), Ordering::Relaxed);
-
-                // Resample to 8kHz into the preallocated scratch buffer
-                let est = ((mono_buf.len() as f64 * AUDIO_RATE as f64 / in_rate.max(1) as f64).ceil() as usize) + RESAMPLER_SLACK;
-                if resampled_buf.len() < est {
-                    resampled_buf.resize(est, 0.0);
-                }
-                let out_len = resampler.process(&mono_buf, &mut resampled_buf);
-                let resampled = &resampled_buf[..out_len];
-
-                // Feed pending far-end frames to the AEC reference, in order.
-                while let Ok(render) = render_rx.try_recv() {
-                    denoiser.feed_render(&render);
-                }
-
-                // Noise suppression, echo cancellation and AGC are independent
-                // WebRTC stages; run the pipeline if any of them is enabled.
-                let noise = mic_controls.noise_cancel();
-                let echo = mic_controls.echo_cancel();
-                let agc = mic_controls.agc();
-                let gate = mic_controls.silence_gate();
-                if noise || echo || agc || gate {
-                    let strength = mic_controls.noise_strength();
-                    denoiser.process_into(
-                        resampled, noise, strength, echo, agc, gate, &mut cleaned_buf,
-                    );
-                    accum.extend_from_slice(&cleaned_buf);
-                } else {
-                    accum.extend_from_slice(resampled);
-                }
-
-                // Drain the speaker-recording copy produced since last time.
-                while let Ok(chunk) = spk_rec_rx.try_recv() {
-                    spk_rec_local.extend(chunk);
-                }
-                while spk_rec_local.len() > PLAYBACK_MAX_SAMPLES {
-                    spk_rec_local.pop_front();
-                }
-
-                // Emit 160-sample (20ms) PCMA frames
-                while accum.len() >= FRAME_SAMPLES {
-                    let mut frame = [0.0f32; FRAME_SAMPLES];
-                    for (dst, src) in frame.iter_mut().zip(accum.drain(..FRAME_SAMPLES)) {
-                        *dst = src;
-                    }
-                    let mut pcm = [0i16; FRAME_SAMPLES];
-                    for (i, s) in frame.iter().enumerate() {
-                        let v = (s * 32767.0).clamp(-32768.0, 32767.0);
-                        pcm[i] = v as i16;
-                    }
-                    let mut spk_pcm = [0i16; FRAME_SAMPLES];
-                    for s in spk_pcm.iter_mut() {
-                        *s = spk_rec_local.pop_front().unwrap_or(0);
-                    }
-                    let mut mix = [0i16; FRAME_SAMPLES];
-                    for i in 0..FRAME_SAMPLES {
-                        let sum = (pcm[i] as i32 + spk_pcm[i] as i32) / 2;
-                        mix[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    }
-                    // Never block the callback: drop on a full queue.
-                    let _ = rec_tx.try_send((RecTarget::Mic, pcm));
-                    let _ = rec_tx.try_send((RecTarget::Spk, spk_pcm));
-                    let _ = rec_tx.try_send((RecTarget::Mix, mix));
-                    let mut alaw = [0u8; FRAME_SAMPLES];
-                    codec::encode_pcm_to_alaw(&pcm, &mut alaw);
-                    let _ = pcma_tx.try_send(alaw);
-                }
-            },
-            |e| tracing::error!("input stream error: {}", e),
-            None,
-        )
+    let in_stream = match in_format {
+        cpal::SampleFormat::F32 => build_input_stream::<f32>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::I16 => build_input_stream::<i16>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::U16 => build_input_stream::<u16>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::I32 => build_input_stream::<i32>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::U32 => build_input_stream::<u32>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::I8 => build_input_stream::<i8>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::U8 => build_input_stream::<u8>(&in_dev, in_stream_cfg, mic_pipeline),
+        cpal::SampleFormat::F64 => build_input_stream::<f64>(&in_dev, in_stream_cfg, mic_pipeline),
+        other => {
+            return Err(AudioError::Stream(format!(
+                "unsupported input sample format: {other:?}"
+            )));
+        }
+    }?;
+    in_stream
+        .play()
         .map_err(|e| AudioError::Stream(e.to_string()))?;
-    in_stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
 
-    // Output stream: smooth resampling from 8kHz mono queue to out_rate * out_channels
-    let mut out_resampler = OutputResampler::new(out_rate);
-    let mut q: VecDeque<f32> = VecDeque::with_capacity(QUEUE_CAPACITY);
-    q.extend(std::iter::repeat_n(0.0f32, QUEUE_CAPACITY));
-    {
-        let (a, b) = q.as_slices();
-        lock_pages(a.as_ptr(), std::mem::size_of_val(a));
-        lock_pages(b.as_ptr(), std::mem::size_of_val(b));
-    }
-    q.clear();
-    let spk_controls = controls.clone();
-    let out_stream = out_dev
-        .build_output_stream(
-            out_cfg.config(),
-            move |data: &mut [f32], _| {
-                let gain = spk_controls.spk_volume();
-                let ch = out_channels.max(1);
-                while let Ok(chunk) = spk_q_rx.try_recv() {
-                    q.extend(chunk);
-                }
-                // Cap at ~200ms to bound latency.
-                while q.len() > PLAYBACK_MAX_SAMPLES {
-                    q.pop_front();
-                }
-                let mut peak = 0.0f32;
-                for frame in data.chunks_mut(ch) {
-                    let s = (out_resampler.next_sample(&mut q) * gain).clamp(-1.0, 1.0);
-                    peak = peak.max(s.abs());
-                    for sample in frame.iter_mut() {
-                        *sample = s;
-                    }
-                }
-                spk_controls.spk_level.store(peak.to_bits(), Ordering::Relaxed);
-            },
-            |e| tracing::error!("output stream error: {}", e),
-            None,
-        )
+    let out_stream = match out_format {
+        cpal::SampleFormat::F32 => {
+            build_output_stream::<f32>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        cpal::SampleFormat::I16 => {
+            build_output_stream::<i16>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        cpal::SampleFormat::U16 => {
+            build_output_stream::<u16>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        cpal::SampleFormat::I32 => {
+            build_output_stream::<i32>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        cpal::SampleFormat::U32 => {
+            build_output_stream::<u32>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        cpal::SampleFormat::I8 => build_output_stream::<i8>(&out_dev, out_stream_cfg, speaker_pipeline),
+        cpal::SampleFormat::U8 => build_output_stream::<u8>(&out_dev, out_stream_cfg, speaker_pipeline),
+        cpal::SampleFormat::F64 => {
+            build_output_stream::<f64>(&out_dev, out_stream_cfg, speaker_pipeline)
+        }
+        other => {
+            return Err(AudioError::Stream(format!(
+                "unsupported output sample format: {other:?}"
+            )));
+        }
+    }?;
+    out_stream
+        .play()
         .map_err(|e| AudioError::Stream(e.to_string()))?;
-    out_stream.play().map_err(|e| AudioError::Stream(e.to_string()))?;
 
-    // Network forwarding thread: mic PCMA -> tokio channel
+    // Network forwarding thread: mic PCMA -> tokio channel.
     let mic_tx_c = mic_tx.clone();
     std::thread::spawn(move || {
         while let Ok(frame) = pcma_rx.recv() {
@@ -598,8 +781,8 @@ pub fn start(
         }
     });
 
-    // Speaker thread: receive PCMA frames from network -> decode -> forward
-    // to the playback callback, the recorder and the AEC reference.
+    // Speaker thread: receive PCMA frames -> decode -> forward to playback,
+    // the recorder and the AEC reference.
     let spk_rec_controls = controls.clone();
     std::thread::spawn(move || {
         while let Some(frame) = spk_rx.blocking_recv() {
@@ -607,9 +790,6 @@ pub fn start(
             let mut pcm = [0i16; FRAME_SAMPLES];
             codec::decode_alaw_to_pcm(&frame[..n], &mut pcm[..n]);
             let _ = spk_rec_tx.try_send(pcm[..n].to_vec());
-            // Feed the far-end signal to the AEC as its reference. This is the
-            // audio the remote party is sending, i.e. what will come out of the
-            // speaker and leak back into the microphone.
             let render: Vec<f32> = pcm[..n].iter().map(|&s| s as f32 / 32768.0).collect();
             if spk_rec_controls.echo_cancel() {
                 let _ = render_tx.try_send(render.clone());
