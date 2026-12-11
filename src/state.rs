@@ -3,7 +3,8 @@
 use crate::config::{AppConfig, AudioTransport};
 use crate::control::ControlEvent;
 use crate::crypto::SessionKeys;
-use std::sync::atomic::AtomicBool;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroize;
@@ -35,9 +36,10 @@ pub enum CallStatus {
 pub struct SessionInfo {
     pub session_id: [u8; 16],
     pub keys: SessionKeys,
-    pub server_udp_port: u16,
-    pub server_tcp_port: Option<u16>,
-    pub server_host: String,
+    /// Resolved UDP audio endpoint.
+    pub server_udp_addr: SocketAddr,
+    /// Resolved TCP audio endpoint, if the server advertised one.
+    pub server_tcp_addr: Option<SocketAddr>,
     /// Effective audio transport for this session (TCP only if both
     /// the config requests it and the server advertised a TCP port).
     pub transport: AudioTransport,
@@ -57,10 +59,13 @@ pub struct AppState {
     pub call_status: CallStatus,
     pub number_input: String,
     pub mute: Arc<AtomicBool>,
+    /// Lock-free copy of the media state for the audio send path. The UI
+    /// holds the state lock while drawing, so the 50 Hz mic task must not
+    /// need it.
+    pub mic_active: Arc<AtomicBool>,
     pub mic_level: f32,
     pub spk_level: f32,
     pub call_start: Option<Instant>,
-    pub incoming_caller: Option<String>,
     pub session: Option<SessionInfo>,
     pub logs: Vec<String>,
     pub audio_running: bool,
@@ -88,10 +93,10 @@ impl AppState {
             call_status: CallStatus::Ready,
             number_input: String::new(),
             mute: Arc::new(AtomicBool::new(mute)),
+            mic_active: Arc::new(AtomicBool::new(false)),
             mic_level: 0.0,
             spk_level: 0.0,
             call_start: None,
-            incoming_caller: None,
             session: None,
             logs: Vec::new(),
             audio_running: false,
@@ -113,7 +118,15 @@ impl AppState {
     /// headless front ends.
     pub fn apply_event(&mut self, ev: &ControlEvent) {
         match ev {
-            ControlEvent::ConnStatus(status) => self.conn_status = *status,
+            ControlEvent::ConnStatus(status) => {
+                self.conn_status = *status;
+                // Drop the audio session and its keys as soon as the control
+                // link is gone; a stale transport must not be shown as active.
+                if matches!(status, ConnStatus::Disconnected | ConnStatus::AuthFailed) {
+                    self.session = None;
+                    self.mic_active.store(false, Ordering::Relaxed);
+                }
+            }
             ControlEvent::CallStatus(status) => {
                 if matches!(status, CallStatus::Connected) {
                     self.call_start = Some(Instant::now());
@@ -122,9 +135,11 @@ impl AppState {
                     self.call_start = None;
                 }
                 self.call_status = status.clone();
-            }
-            ControlEvent::Incoming(caller) => {
-                self.incoming_caller = Some(caller.clone());
+                // Keep TCP audio aligned with actual microphone media: an
+                // established call streams, hold/ringing do not. This avoids
+                // filling the TCP socket while the server is not reading.
+                self.mic_active
+                    .store(matches!(status, CallStatus::Connected), Ordering::Relaxed);
             }
             ControlEvent::Session(session) => {
                 self.session = Some(session.clone());
@@ -271,11 +286,13 @@ mod tests {
         assert!(!st.can_dial("**601"));
 
         st.apply_event(&ControlEvent::CallStatus(CallStatus::Connected));
+        assert!(st.mic_active.load(Ordering::Relaxed));
         assert_eq!(st.keypad_mode(), KeypadMode::Dtmf);
         assert!(st.can_hold());
         assert!(!st.can_resume());
 
         st.apply_event(&ControlEvent::CallStatus(CallStatus::OnHold));
+        assert!(!st.mic_active.load(Ordering::Relaxed));
         assert!(st.can_resume());
         assert_eq!(st.keypad_mode(), KeypadMode::Disabled);
     }

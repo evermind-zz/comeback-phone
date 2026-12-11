@@ -123,6 +123,30 @@ pub fn encode_bytes(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Call-state names reported by baresip's `get_call_state`.
+pub mod call_state {
+    pub const INCOMING: &str = "INCOMING";
+    pub const OUTGOING: &str = "OUTGOING";
+    pub const RINGING: &str = "RINGING";
+    pub const EARLY: &str = "EARLY";
+    pub const ESTABLISHED: &str = "ESTABLISHED";
+    pub const TERMINATED: &str = "TERMINATED";
+    pub const IDLE: &str = "IDLE";
+}
+
+/// Event names emitted by baresip and forwarded by ctrl_tcp.
+pub mod call_event {
+    pub const INCOMING: &str = "CALL_INCOMING";
+    pub const OUTGOING: &str = "CALL_OUTGOING";
+    pub const RINGING: &str = "CALL_RINGING";
+    pub const PROGRESS: &str = "CALL_PROGRESS";
+    pub const ANSWERED: &str = "CALL_ANSWERED";
+    pub const ESTABLISHED: &str = "CALL_ESTABLISHED";
+    pub const CLOSED: &str = "CALL_CLOSED";
+    pub const HOLD: &str = "CALL_HOLD";
+    pub const RESUME: &str = "CALL_RESUME";
+}
+
 /// Upper bound for one control netstring. Mirrors NETSTRING_RECV_MAX in the
 /// Baresip fork so a peer cannot make either side buffer without limit.
 pub const MAX_CTRL_FRAME: usize = 1024 * 1024;
@@ -182,8 +206,10 @@ pub fn decode_one_bytes(buf: &[u8]) -> Frame<&[u8]> {
 
 /// Length prefix for TCP audio frames: 2-byte big-endian frame length,
 /// followed by one AEAD audio frame (same layout as a UDP datagram).
+/// Mirrors CF_TCP_AUDIO_LEN_PREFIX in include/crypto_frame.h.
 pub const TCP_AUDIO_LEN_LEN: usize = 2;
 /// Upper bound for a single TCP audio frame (audio frames are ~209 bytes).
+/// Mirrors CF_TCP_AUDIO_MAX_FRAME in include/crypto_frame.h.
 pub const TCP_AUDIO_MAX_FRAME: usize = 2048;
 
 /// Encode one length-prefixed TCP audio frame. Returns None if oversized.
@@ -230,6 +256,10 @@ pub fn decode_one(buf: &[u8]) -> Frame<CtrlMessage> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
     fn tcp_audio_frame_roundtrip() {
         let frame = vec![0xABu8; 209];
@@ -253,10 +283,6 @@ pub fn decode_one(buf: &[u8]) -> Frame<CtrlMessage> {
         assert!(encode_tcp_audio_frame(&[]).is_none());
         assert!(encode_tcp_audio_frame(&vec![0u8; TCP_AUDIO_MAX_FRAME + 1]).is_none());
     }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn roundtrip() {
