@@ -341,6 +341,7 @@ pub async fn run(
     state: Arc<tokio::sync::Mutex<AppState>>,
 ) {
     tracing::debug!("net: network::run started");
+    let mic_active = state.lock().await.mic_active.clone();
     let mut retry_delay = INITIAL_RETRY_DELAY;
     let mut should_run = true;
 
@@ -367,6 +368,7 @@ pub async fn run(
         let mut udp_buf = [0u8; READ_BUF];
         let mut replay = ReplayWindow::new();
         let mut session_opt: Option<SessionInfo> = None;
+        let mut dropped: u64 = 0;
         loop {
             tokio::select! {
                 r = udp_udp.recv_from(&mut udp_buf) => {
@@ -374,7 +376,7 @@ pub async fn run(
                         && let Some(sess) = &session_opt {
                             match decrypt_packet(&sess.keys, &sess.session_id, &udp_buf[..n], &mut replay) {
                                 Ok((_seq, _ts, payload)) => {
-                                    let _ = spk_pcma_tx_udp.send(payload.to_vec()).await;
+                                    offer_speaker_frame(&spk_pcma_tx_udp, payload, &mut dropped);
                                 }
                                 Err(e) => tracing::debug!("net: udp decrypt failed: {}", e),
                             }
@@ -395,50 +397,36 @@ pub async fn run(
         }
     });
 
-    // Spawn persistent mic audio send task
-    // Use a shared Arc<Mutex> for session to avoid select! starvation
-    let session_mic = Arc::new(tokio::sync::Mutex::new(None::<SessionInfo>));
-    let session_mic_watch = session_mic.clone();
-    
-    // Task to watch session changes - use crossbeam channel for Send safety
-    let (session_update_tx, session_update_rx) = crossbeam_channel::bounded(1);
+    // Spawn persistent mic audio send task. The watch receiver is read
+    // directly; an intermediate bounded channel could drop the newest
+    // session when updates arrive back-to-back.
     let mut session_rx_mic = session_rx.clone();
-    tokio::spawn(async move {
-        loop {
-            if let Ok(()) = session_rx_mic.changed().await
-                && let Some(sess) = session_rx_mic.borrow().as_ref() {
-                    let _ = session_update_tx.send(sess.clone());
-                }
-        }
-    });
-
     let udp_mic = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: mic task: convert failed: {}", e); return; } };
     // Channel carrying encrypted mic frames to the TCP audio task.
     // A single seq counter feeds both transports so the server replay window
     // stays consistent if the transport changes mid-session.
     let (tcp_mic_tx, tcp_mic_rx) = mpsc::channel::<Vec<u8>>(TCP_MIC_CHANNEL_CAPACITY);
-    let state_mic = state.clone();
+    let mic_active_task = mic_active.clone();
     tokio::spawn(async move {
         let mut mic_pcma_rx = mic_pcma_rx;
         let mut seq_counter: u64 = 0;
+        let mut session_mic = session_rx_mic.borrow().clone();
         loop {
-            // Check for session updates
-            if let Ok(sess) = session_update_rx.try_recv() {
-                let mut guard = session_mic_watch.lock().await;
-                *guard = Some(sess);
+            // Pick up the newest session without holding a watch borrow
+            // across the frame await.
+            if session_rx_mic.has_changed().unwrap_or(false) {
+                session_mic = session_rx_mic.borrow_and_update().clone();
             }
 
             let frame = mic_pcma_rx.recv().await;
-            if let Some(frame) = frame {
-                // Get current session
-                let session_opt = session_mic.lock().await.clone();
-                if let Some(sess) = session_opt {
+            if let Some(frame) = frame
+                && let Some(sess) = session_mic.as_ref()
+            {
                     // Do not stream audio while no call is active. Otherwise the
                     // frames queue up in the server socket (the server only
                     // reads during a call) and a later call starts with a stale
                     // backlog and wrong timing.
-                    let in_call = state_mic.lock().await.in_call();
-                    if !in_call {
+                    if !mic_active_task.load(Ordering::Relaxed) {
                         continue;
                     }
                     seq_counter += 1;
@@ -480,12 +468,17 @@ pub async fn run(
         let spk_pcma_tx_tcp = spk_pcma_tx.clone();
         let mut session_rx_tcp = session_rx.clone();
         let event_tx_tcp_audio = event_tx.clone();
+        let mic_active_tcp = mic_active.clone();
         tokio::spawn(async move {
             let mut tcp_mic_rx = tcp_mic_rx;
             // (session_id, rx_seq) kept across reconnects within one session.
             let mut seq_state: Option<([u8; SESSION_ID_LEN], StrictSeq)> = None;
+            let mut dropped: u64 = 0;
             loop {
-                let sess = session_rx_tcp.borrow().clone().filter(|s: &SessionInfo| s.transport == AudioTransport::Tcp);
+                let sess = session_rx_tcp
+                    .borrow_and_update()
+                    .clone()
+                    .filter(|s: &SessionInfo| s.transport == AudioTransport::Tcp);
                 let Some(sess) = sess else {
                     seq_state = None;
                     if session_rx_tcp.changed().await.is_err() {
@@ -496,11 +489,37 @@ pub async fn run(
                 if seq_state.as_ref().map(|(sid, _)| *sid != sess.session_id).unwrap_or(true) {
                     seq_state = Some((sess.session_id, StrictSeq::new()));
                 }
-                let addr = format!("{}:{}", sess.server_host, sess.server_tcp_port.unwrap_or(DEFAULT_AUDIO_PORT));
-                let stream = match tcp_audio_connect(&addr).await {
-                    Ok(s) => s,
-                    Err(e) => {
+                // Connect the TCP audio stream only while an established call
+                // is streaming. An idle pending connection is unauthenticated
+                // until its first frame and must not linger.
+                if !mic_active_tcp.load(Ordering::Relaxed) {
+                    // Discard frames queued before the call/hold transition;
+                    // they would otherwise be played at the start of the next
+                    // established call.
+                    while tcp_mic_rx.try_recv().is_ok() {}
+                    tokio::select! {
+                        r = session_rx_tcp.changed() => {
+                            if r.is_err() {
+                                return;
+                            }
+                        }
+                        _ = sleep(Duration::from_millis(CALL_ACTIVE_POLL_MS)) => {}
+                    }
+                    continue;
+                }
+                let Some(addr) = sess.server_tcp_addr else {
+                    sleep(Duration::from_millis(TCP_AUDIO_RETRY_MS)).await;
+                    continue;
+                };
+                let stream = match timeout(TCP_AUDIO_CONNECT_TIMEOUT, tcp_audio_connect(addr)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
                         tracing::debug!("net: tcp audio connect to {} failed ({}), retrying", addr, e);
+                        sleep(Duration::from_millis(TCP_AUDIO_RETRY_MS)).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::debug!("net: tcp audio connect to {} timed out, retrying", addr);
                         sleep(Duration::from_millis(TCP_AUDIO_RETRY_MS)).await;
                         continue;
                     }
@@ -509,6 +528,7 @@ pub async fn run(
                 let _ = event_tx_tcp_audio.send(ControlEvent::Log(format!("tcp audio connected: {}", addr)));
                 let (mut rd, mut wr) = stream.into_split();
                 let mut read_buf: Vec<u8> = Vec::new();
+                let mut last_rx = Instant::now();
                 // I/O loop for this connection. Drops out on error/EOF or when
                 // the session no longer wants TCP, then reconnects if needed.
                 loop {
@@ -516,17 +536,29 @@ pub async fn run(
                         biased;
                         _ = session_rx_tcp.changed() => {
                             tracing::debug!("net: tcp audio: session changed, closing connection");
+                            while tcp_mic_rx.try_recv().is_ok() {}
                             break;
                         }
-                        r = tcp_audio_read_frame(&mut rd, &mut read_buf) => {
+                        r = timeout(
+                            TCP_AUDIO_READ_TIMEOUT,
+                            tcp_audio_read_frame(&mut rd, &mut read_buf),
+                        ) => {
+                            let r = match r {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    tracing::debug!("net: tcp audio: read timed out, reconnecting");
+                                    break;
+                                }
+                            };
                             match r {
                                 Ok(Some(frame)) => {
+                                    last_rx = Instant::now();
                                     let (_, state) = seq_state.as_mut().expect("seq state set");
                                     match decrypt_frame(&sess.keys.rx_key, &sess.session_id, &frame) {
                                         Ok((seq, _ts, pt)) if state.accept(seq) && pt.len() == AUDIO_PAYLOAD => {
                                             let mut payload = [0u8; AUDIO_PAYLOAD];
                                             payload.copy_from_slice(&pt);
-                                            let _ = spk_pcma_tx_tcp.send(payload.to_vec()).await;
+                                            offer_speaker_frame(&spk_pcma_tx_tcp, payload, &mut dropped);
                                         }
                                         Ok(_) => tracing::debug!("net: tcp audio: replay/length rejected"),
                                         Err(e) => tracing::debug!("net: tcp audio decrypt failed: {}", e),
@@ -541,11 +573,23 @@ pub async fn run(
                         m = tcp_mic_rx.recv() => {
                             match m {
                                 Some(pkt) => {
+                                    if last_rx.elapsed() > TCP_AUDIO_READ_TIMEOUT {
+                                        tracing::debug!("net: tcp audio: no server frames, reconnecting");
+                                        break;
+                                    }
                                     match encode_tcp_audio_frame(&pkt) {
                                         Some(out) => {
-                                            if wr.write_all(&out).await.is_err() {
-                                                tracing::debug!("net: tcp audio: write failed, reconnecting");
-                                                break;
+                                            match timeout(
+                                                TCP_AUDIO_WRITE_TIMEOUT,
+                                                wr.write_all(&out),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {}
+                                                _ => {
+                                                    tracing::debug!("net: tcp audio: write failed, reconnecting");
+                                                    break;
+                                                }
                                             }
                                         }
                                         None => tracing::debug!("net: tcp audio: oversized frame dropped"),
@@ -785,7 +829,6 @@ pub async fn run(
                         let state_sess = state.clone();
                         let mut wr_sess = wr;
                         let session_tx_sess = session_tx.clone();
-                        let session_rx_sess = session_rx.clone();
                         let crypto_sess = crypto.clone();
                         tokio::spawn(async move {
                             loop {
