@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0
 
 ### Networking
 - IPv6 audio: resolve the audio endpoints in the family of the established
