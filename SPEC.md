@@ -1,5 +1,10 @@
 # Specification: Production-Ready Baresip VoIP System with Native Rust Dialer
 
+> Technical reference for the current implementation. User setup and operation
+> are in [`README.md`](README.md); the original requirements brief is
+> [`phone-trap-spec.md`](phone-trap-spec.md). For protocol and configuration
+> semantics, this file is authoritative.
+
 ## 1. Project Overview
 
 Two components:
@@ -15,7 +20,6 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 | Simultaneous clients | Exactly one authenticated client initially |
 | Network access | VPN only (IPv4/IPv6) |
 | Address families | IPv4 and IPv6; dual-stack listeners optional |
-| Alternative transport security | TLS for TCP if no VPN |
 | UDP audio security | Authenticated encryption with per-session keys |
 | Audio codec | G.711 A-law (PCMA) |
 | Sample rate | 8,000 Hz |
@@ -61,6 +65,31 @@ hex; both ends must use the same mode.)
 The audio address family follows the authenticated control connection; the
 dialer resolves the audio host once per session and prefers that family. No
 address is carried in the control protocol.
+
+### Key exchange and framing
+
+Control and audio share the same AEAD frame:
+
+```
+[version:1][session_id:16][seq:8 BE][timestamp:8 BE][ciphertext][tag:16]
+```
+
+On TCP the frame is the netstring payload; on UDP it is the whole datagram.
+AAD is the 33-byte header; the nonce is `seq` plus four zero bytes.
+
+Before auth, client and server exchange ephemeral X25519 public keys in
+plaintext. The server proves knowledge of the password with
+HMAC-SHA256(HKDF(password), `"kx-server" || client_pub || server_pub`). After
+that, the password and all commands travel inside the encrypted channel.
+
+Four 256-bit keys are derived with HKDF-SHA256 from the X25519 shared secret
+and the session id, using labels `ctrl_c2s`, `ctrl_s2c`, `audio_c2s`,
+`audio_s2c`. A new session id per connection lets sequence numbers restart;
+TCP requires strictly increasing sequence numbers, UDP uses a 128-packet
+replay window.
+
+> Use a long, strong control password: a captured handshake permits offline
+> guessing if the password is weak.
 
 ## 5. Audio Packet Format (UDP datagram or TCP frame payload)
 
@@ -112,18 +141,19 @@ separately. A `::` wildcard uses a dual-stack IPv6 socket with an IPv4 fallback.
 
 - Cargo project `comeback-phone`.
 - GUI: eframe/egui + wgpu.
-- Audio: cpal, rubato, pure Rust PCMA, ringbuf.
+- Audio: cpal, sonora (WebRTC DSP), pure Rust PCMA, bounded crossbeam queues.
 - Network: tokio TCP+UDP, reconnection with backoff+jitter.
 - Config: serde+toml, directories, keyring.
-- Crypto: chacha20poly1305.
+- Crypto: chacha20poly1305, x25519-dalek, hkdf/sha2.
 
-Modules: main, app, ui, audio, audio_devices, resampler, codec, network, control, protocol, crypto, config, state.
+Modules: main, app, ui, audio, audio_devices, codec, config, control, crypto,
+denoise, network, protocol, recorder, state, timefmt.
 
 ## 9. Headless Testability
 
 Core logic exposed via library crate; integration tests in `tests/integration_headless.rs` run without display/audio.
 
-## 10. Build
+## 10. Build and test
 
 Client:
 ```
@@ -132,16 +162,38 @@ cargo build --release
 cargo test
 cargo test --test integration_headless
 ```
+Prerequisites: Rust 1.95+, ALSA dev on Linux. Windows/macOS use their native
+toolchains.
 
-Server: build Baresip with ctrl_tcp + netaudio modules; install libsodium; configure; restart.
+Server: build the Baresip fork with `ctrl_tcp` and `netaudio` enabled and
+libsodium available, then install the modules. The fork lives at
+[evermind-zz/baresip](https://github.com/evermind-zz/baresip).
 
-## 11. Firewall
+## 11. Deployment (embedded)
 
-- TCP 4444 (control) — VPN only, IPv4 and/or IPv6.
-- UDP/TCP 5000 (audio) — VPN only, IPv4 and/or IPv6.
-- Preserve existing Docker chains.
+1. Build Baresip with `ctrl_tcp` and `netaudio`.
+2. Install libsodium on the target.
+3. Copy the module `.so` files and update the Baresip config (see section 7).
+4. Restrict the config file permissions (`chmod 600`).
+5. Restart Baresip.
 
-## 12. Maturity Status
+The server binary/scripts are distributed as `baresip-<commit>-<target>-<variant>.tar.gz`;
+dynamic archives bundle libre, libsodium and mbedTLS with an `$ORIGIN` rpath,
+static archives are self-contained. `baresip.sh` starts Baresip with the
+bundled config and modules.
+
+## 12. CI and releases
+
+- `.github/workflows/ci.yml` builds and tests the dialer on Linux, macOS and
+  Windows for every push/PR.
+- `.github/workflows/release.yml` runs on a `v*` tag or manually and publishes
+  Linux `.tar.gz`/`.deb`/`.rpm`, Windows `.zip`, and macOS `.app.tar.gz`/`.dmg`.
+- `.github/workflows/baresip-build.yml` cross-builds the Baresip fork for
+  `x86_64`, `i686`, `aarch64`, `armv7hf`, big/little-endian MIPS and the static
+  FRITZ!Box 7590 target, in dynamic and static variants. The tarballs are
+  attached to the same release as the dialer packages.
+
+## 13. Maturity status
 
 - Rust client: compiled + unit-tested + headless integration-tested on Linux.
 - C server: compiled + integration-tested (auth/session) on Linux; IPv6
