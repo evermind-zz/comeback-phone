@@ -190,25 +190,28 @@ impl ReplayWindow {
                 true
             }
             Some(h) if seq > h => {
-                let shift = (seq - h) as usize;
-                if shift >= u128::BITS as usize {
+                // Compare in u64: casting a large difference to usize would
+                // truncate on 32-bit targets and corrupt the window.
+                let shift = seq - h;
+                if shift >= u128::BITS as u64 {
                     self.bitmap = 1;
                 } else {
-                    self.bitmap <<= shift;
+                    self.bitmap <<= shift as usize;
                     self.bitmap |= 1;
                 }
                 self.highest = Some(seq);
                 true
             }
             Some(h) => {
-                let diff = (h - seq) as usize;
-                if diff >= u128::BITS as usize {
+                let diff = h - seq;
+                if diff >= u128::BITS as u64 {
                     return false;
                 }
-                if self.bitmap & (1u128 << diff) != 0 {
+                let bit = 1u128 << diff as usize;
+                if self.bitmap & bit != 0 {
                     return false; // duplicate
                 }
-                self.bitmap |= 1u128 << diff;
+                self.bitmap |= bit;
                 true
             }
         }
@@ -427,6 +430,33 @@ mod tests {
         let d2 = derive_all_keys(psk, &sid);
         assert_eq!(d2.ctrl_c2s, a);
         assert_eq!(d2.audio_s2c, d);
+    }
+
+    #[test]
+    fn replay_window_handles_large_gaps_without_truncation() {
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(1));
+        // A gap larger than the window resets the bitmap.
+        assert!(w.accept(1 + u32::MAX as u64));
+        assert!(!w.accept(1));
+        // Far-future and ancient sequence numbers must not panic or wrap.
+        assert!(w.accept(u64::MAX));
+        assert!(!w.accept(0));
+        assert!(!w.accept(u64::MAX));
+    }
+
+    #[test]
+    fn replay_window_accepts_in_window_reordering() {
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(100));
+        assert!(w.accept(102));
+        assert!(w.accept(101));
+        assert!(!w.accept(101));
+        // 100 is still inside the 128-packet window.
+        assert!(!w.accept(100));
+        // A sequence older than the 128-packet window is rejected.
+        assert!(w.accept(300));
+        assert!(!w.accept(100));
     }
 
     #[test]
