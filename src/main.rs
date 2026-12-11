@@ -337,11 +337,12 @@ fn run_headless(
     };
 
     // Start audio capture/playback
+    let mut spk_rx = Some(spk_rx);
     let audio_handles = match comeback_phone::audio::start(
         mic_name.as_deref(),
         spk_name.as_deref(),
         mic_tx.clone(),
-        spk_rx,
+        &mut spk_rx,
         controls.clone(),
     ) {
         Ok(h) => h,

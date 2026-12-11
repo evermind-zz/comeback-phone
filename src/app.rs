@@ -10,11 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 const REPAINT_MS: u64 = 50;
 const RESULT_CHANNEL_CAPACITY: usize = 1;
 
-#[derive(Debug, Clone, PartialEq)]
+/// Result of a background audio start. On failure the playback receiver is
+/// returned so a later attempt can retry without losing the network side.
+type AudioStartResult = Result<AudioHandles, (String, Option<mpsc::Receiver<Vec<u8>>>)>;
+
+#[derive(Clone, PartialEq)]
 pub struct SettingsDraft {
     pub server_host: String,
     pub tcp_port: u16,
@@ -105,7 +110,7 @@ pub struct ComeBackPhoneApp {
     device_tx: Sender<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     device_rx: Receiver<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     device_refresh_pending: bool,
-    audio_start_rx: Option<Receiver<Result<AudioHandles, String>>>,
+    audio_start_rx: Option<Receiver<AudioStartResult>>,
     audio_start_pending: bool,
     pending_persist: Option<(AppConfig, String)>,
     persist_task: Option<tokio::task::JoinHandle<()>>,
@@ -456,9 +461,10 @@ impl ComeBackPhoneApp {
         if self.audio_handles.is_some() || self.audio_start_pending {
             return;
         }
-        let Some(spk_rx) = self.spk_rx.take() else {
+        let mut spk_rx = self.spk_rx.take();
+        if spk_rx.is_none() {
             return;
-        };
+        }
         let (mic_name, spk_name) = {
             let st = self.rt.block_on(self.state.lock());
             (st.config.mic_device.clone(), st.config.spk_device.clone())
@@ -469,14 +475,16 @@ impl ComeBackPhoneApp {
         let mic_tx = self.mic_tx.clone();
         let controls = self.audio_controls.clone();
         std::thread::spawn(move || {
-            let result = crate::audio::start(
+            let result = match crate::audio::start(
                 mic_name.as_deref(),
                 spk_name.as_deref(),
                 mic_tx,
-                spk_rx,
+                &mut spk_rx,
                 controls,
-            )
-            .map_err(|e| e.to_string());
+            ) {
+                Ok(handles) => Ok(handles),
+                Err(e) => Err((e.to_string(), spk_rx)),
+            };
             let _ = tx.send(result);
         });
     }
@@ -505,9 +513,10 @@ impl ComeBackPhoneApp {
                 }
                 self.audio_handles = Some(handles);
             }
-            Ok(Err(e)) => {
+            Ok(Err((e, spk_rx))) => {
                 self.audio_start_pending = false;
                 self.audio_start_rx = None;
+                self.spk_rx = spk_rx;
                 let mut st = self.rt.block_on(self.state.lock());
                 st.log(format!("audio start failed: {e}"));
             }

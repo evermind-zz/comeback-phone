@@ -655,12 +655,13 @@ where
 }
 
 /// Start audio. Mic PCMA frames are sent on `mic_tx`. Incoming PCMA frames
-/// are received on `spk_rx` and played.
+/// are received on `spk_rx` and played. The receiver is taken only after all
+/// fallible device setup has succeeded, so a failed start can be retried.
 pub fn start(
     mic_name: Option<&str>,
     spk_name: Option<&str>,
     mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
-    mut spk_rx: mpsc::Receiver<Vec<u8>>,
+    spk_rx: &mut Option<mpsc::Receiver<Vec<u8>>>,
     controls: AudioControls,
 ) -> Result<AudioHandles, AudioError> {
     let _host = cpal::default_host();
@@ -820,7 +821,11 @@ pub fn start(
     });
 
     // Speaker thread: receive PCMA frames -> decode -> forward to playback,
-    // the recorder and the AEC reference.
+    // the recorder and the AEC reference. Take the receiver only now, after
+    // every fallible device operation has succeeded.
+    let mut spk_rx = spk_rx
+        .take()
+        .ok_or_else(|| AudioError::Stream("speaker receiver already taken".into()))?;
     let spk_rec_controls = controls.clone();
     std::thread::spawn(move || {
         while let Some(frame) = spk_rx.blocking_recv() {
