@@ -39,6 +39,8 @@ const COLOR_METER_SPK: Color32 = Color32::from_rgb(56, 189, 248);
 const KEYPAD_SPACING_X: f32 = 8.0;
 const KEYPAD_SPACING_Y: f32 = 6.0;
 const CONTENT_HORIZONTAL_MARGIN: f32 = 8.0;
+const CONTENT_TOP_MARGIN: f32 = 8.0;
+const CONTENT_BOTTOM_MARGIN: f32 = 8.0;
 const CONTENT_MAX_WIDTH: f32 = 440.0;
 const KEYPAD_BUTTON_RADIUS: u8 = 12;
 const KEYPAD_DIGIT_Y_OFFSET: f32 = 10.0;
@@ -385,6 +387,7 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         let status_width = content_width;
         ui.vertical_centered(|ui| {
             ui.set_width(content_width);
+            ui.add_space(CONTENT_TOP_MARGIN);
         egui::Frame::group(ui.style())
             .fill(connection_color.gamma_multiply(0.18))
             .stroke(egui::Stroke::new(1.0, connection_color.gamma_multiply(0.7)))
@@ -997,6 +1000,8 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                         );
                     });
             });
+
+        ui.add_space(CONTENT_BOTTOM_MARGIN);
 
         // Keyboard shortcuts are scoped to the number field / non-text UI.
         let (enter, escape) = ctx.input(|input| {
