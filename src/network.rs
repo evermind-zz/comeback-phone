@@ -216,19 +216,72 @@ fn command_message(command: ControlCmd) -> Option<CtrlMessage> {
     })
 }
 
-/// Resolve a host name once per audio session. Both the UDP socket and the
-/// fork's netaudio TCP listener are IPv4-only, so pick an IPv4 address.
-async fn resolve_audio_addr(host: &str, port: u16, ipv4_only: bool) -> Option<SocketAddr> {
-    match tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port))).await {
-        Ok(Ok(addrs)) => addrs.into_iter().find(|addr| !ipv4_only || addr.is_ipv4()),
-        Ok(Err(e)) => {
-            tracing::debug!("net: cannot resolve {}:{}: {}", host, port, e);
+/// Resolve a host name once per audio session. Prefer the family of the
+/// established control connection, then fall back to the other family.
+async fn resolve_audio_addr(host: &str, port: u16, prefer_ipv4: bool) -> Option<SocketAddr> {
+    let addrs: Vec<SocketAddr> =
+        match tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(addrs)) => addrs.collect(),
+            Ok(Err(e)) => {
+                tracing::debug!("net: cannot resolve {}:{}: {}", host, port, e);
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!("net: resolving {}:{} timed out", host, port);
+                return None;
+            }
+        };
+    // Stable sort in the helper: preferred family first, DNS order within
+    // each family.
+    choose_audio_addr(addrs, prefer_ipv4)
+}
+
+/// Pick the first address of the preferred family, falling back to the other.
+fn choose_audio_addr(
+    mut addrs: Vec<SocketAddr>,
+    prefer_ipv4: bool,
+) -> Option<SocketAddr> {
+    addrs.sort_by_key(|addr| addr.is_ipv4() != prefer_ipv4);
+    addrs.into_iter().next()
+}
+
+/// Duplicate a bound std UDP socket into the tokio reactor. The duplicate
+/// shares the local port, so receive and send use the same peer port.
+fn duplicate_udp(std: &StdUdpSocket, label: &str) -> Option<UdpSocket> {
+    match std.try_clone().and_then(UdpSocket::from_std) {
+        Ok(sock) => Some(sock),
+        Err(e) => {
+            tracing::debug!("net: {} udp convert failed: {}", label, e);
             None
         }
-        Err(_) => {
-            tracing::debug!("net: resolving {}:{} timed out", host, port);
-            None
-        }
+    }
+}
+
+/// Receive on an optional IPv6 socket; never resolves while it is absent.
+async fn recv_optional(
+    sock: &Option<UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match sock {
+        Some(sock) => sock.recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Decrypt one UDP datagram for the current session and offer it to playback.
+fn handle_udp_datagram(
+    session: &Option<SessionInfo>,
+    data: &[u8],
+    replay: &mut ReplayWindow,
+    tx: &mpsc::Sender<Vec<u8>>,
+    dropped: &mut u64,
+) {
+    let Some(sess) = session else {
+        return;
+    };
+    match decrypt_packet(&sess.keys, &sess.session_id, data, replay) {
+        Ok((_seq, _ts, payload)) => offer_speaker_frame(tx, payload, dropped),
+        Err(e) => tracing::debug!("net: udp decrypt failed: {}", e),
     }
 }
 
@@ -345,42 +398,71 @@ pub async fn run(
     let mut retry_delay = INITIAL_RETRY_DELAY;
     let mut should_run = true;
 
-    // UDP socket (bound once) - use std socket for cloning, then convert to tokio
-    let std_udp = match StdUdpSocket::bind("0.0.0.0:0") {
+    // UDP sockets (bound once). One socket per family; the session address
+    // picks which one sends. IPv6 is optional so v4-only hosts still work.
+    let std_udp_v4 = match StdUdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
         Err(e) => {
             let _ = event_tx.send(ControlEvent::Log(format!("udp bind failed: {}", e)));
             return;
         }
     };
-    std_udp.set_nonblocking(true).ok();
-    let udp_std = std_udp; // keep for cloning
-    tracing::debug!("net: UDP socket bound");
+    std_udp_v4.set_nonblocking(true).ok();
+    let std_udp_v6 = match StdUdpSocket::bind("[::]:0") {
+        Ok(s) => {
+            s.set_nonblocking(true).ok();
+            Some(s)
+        }
+        Err(e) => {
+            tracing::debug!("net: IPv6 UDP bind failed ({}), audio is IPv4-only", e);
+            None
+        }
+    };
+    tracing::debug!("net: UDP sockets bound (ipv6={})", std_udp_v6.is_some());
 
     // Session state shared between tasks
     let (session_tx, session_rx) = watch::channel(None::<SessionInfo>);
 
-    // Spawn persistent UDP receive task
+    // Spawn persistent UDP receive task. Both family sockets feed the same
+    // session/replay state; only the socket that received the datagram matters.
     let spk_pcma_tx_udp = spk_pcma_tx.clone();
-    let udp_udp = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: udp task: convert failed: {}", e); return; } };
+    let Some(udp_udp_v4) = duplicate_udp(&std_udp_v4, "udp task") else {
+        let _ = event_tx.send(ControlEvent::Log("udp task failed".into()));
+        return;
+    };
+    let udp_udp_v6 = std_udp_v6
+        .as_ref()
+        .and_then(|s| duplicate_udp(s, "udp task v6"));
     let mut session_rx_udp = session_rx.clone();
     tokio::spawn(async move {
-        let mut udp_buf = [0u8; READ_BUF];
+        let mut udp_buf_v4 = [0u8; READ_BUF];
+        let mut udp_buf_v6 = [0u8; READ_BUF];
         let mut replay = ReplayWindow::new();
         let mut session_opt: Option<SessionInfo> = None;
         let mut dropped: u64 = 0;
         loop {
             tokio::select! {
-                r = udp_udp.recv_from(&mut udp_buf) => {
-                    if let Ok((n, _)) = r
-                        && let Some(sess) = &session_opt {
-                            match decrypt_packet(&sess.keys, &sess.session_id, &udp_buf[..n], &mut replay) {
-                                Ok((_seq, _ts, payload)) => {
-                                    offer_speaker_frame(&spk_pcma_tx_udp, payload, &mut dropped);
-                                }
-                                Err(e) => tracing::debug!("net: udp decrypt failed: {}", e),
-                            }
-                        }
+                r = udp_udp_v4.recv_from(&mut udp_buf_v4) => {
+                    if let Ok((n, _)) = r {
+                        handle_udp_datagram(
+                            &session_opt,
+                            &udp_buf_v4[..n],
+                            &mut replay,
+                            &spk_pcma_tx_udp,
+                            &mut dropped,
+                        );
+                    }
+                }
+                r = recv_optional(&udp_udp_v6, &mut udp_buf_v6) => {
+                    if let Ok((n, _)) = r {
+                        handle_udp_datagram(
+                            &session_opt,
+                            &udp_buf_v6[..n],
+                            &mut replay,
+                            &spk_pcma_tx_udp,
+                            &mut dropped,
+                        );
+                    }
                 }
                 res = session_rx_udp.changed() => {
                     if res.is_err() {
@@ -401,7 +483,13 @@ pub async fn run(
     // directly; an intermediate bounded channel could drop the newest
     // session when updates arrive back-to-back.
     let mut session_rx_mic = session_rx.clone();
-    let udp_mic = match UdpSocket::from_std(udp_std.try_clone().expect("udp clone")) { Ok(s) => s, Err(e) => { tracing::debug!("net: mic task: convert failed: {}", e); return; } };
+    let Some(udp_mic_v4) = duplicate_udp(&std_udp_v4, "mic task") else {
+        let _ = event_tx.send(ControlEvent::Log("mic task failed".into()));
+        return;
+    };
+    let udp_mic_v6 = std_udp_v6
+        .as_ref()
+        .and_then(|s| duplicate_udp(s, "mic task v6"));
     // Channel carrying encrypted mic frames to the TCP audio task.
     // A single seq counter feeds both transports so the server replay window
     // stays consistent if the transport changes mid-session.
@@ -441,16 +529,31 @@ pub async fn run(
                             tracing::debug!("net: mic task: tcp audio channel full, dropping frame");
                         }
                     } else {
+                        let dest = sess.server_udp_addr;
+                        let sock = if dest.is_ipv4() {
+                            &udp_mic_v4
+                        } else {
+                            match &udp_mic_v6 {
+                                Some(sock) => sock,
+                                None => {
+                                    tracing::debug!(
+                                        "net: mic task: no IPv6 socket for {}",
+                                        dest
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
                         if seq_counter <= 3 {
-                            tracing::debug!("net: mic task: sending audio to {}", sess.server_udp_addr);
+                            tracing::debug!("net: mic task: sending audio to {}", dest);
                         }
-                        match udp_mic.send_to(&pkt, sess.server_udp_addr).await {
+                        match sock.send_to(&pkt, dest).await {
                             Ok(n) => {
                                 if seq_counter <= 3 {
                                     tracing::debug!(
                                         "net: mic task: sent {} bytes to {}",
                                         n,
-                                        sess.server_udp_addr
+                                        dest
                                     );
                                 }
                             }
@@ -642,6 +745,8 @@ pub async fn run(
             match TcpStream::connect((host.as_str(), tcp_port)).await {
                 Ok(stream) => {
                     tracing::debug!("net: TCP connected");
+                    let control_is_ipv4 =
+                        stream.peer_addr().map(|addr| addr.is_ipv4()).unwrap_or(true);
                     let token = format!("req-{}", attempt);
                     let mut auth_msg = CtrlMessage::with_params(
                         cmd::AUTH,
@@ -845,7 +950,7 @@ pub async fn run(
                                                     let want_tcp = st.config.audio_transport == AudioTransport::Tcp;
                                                     drop(st);
                                                     let Some(udp_addr) =
-                                                        resolve_audio_addr(&host, port, true).await
+                                                        resolve_audio_addr(&host, port, control_is_ipv4).await
                                                     else {
                                                         let _ = event_tx_sess.send(ControlEvent::Log(
                                                             format!("cannot resolve audio address {host}:{port}"),
@@ -866,7 +971,7 @@ pub async fn run(
                                                         match resolve_audio_addr(
                                                             &host,
                                                             tcp_port.unwrap_or(DEFAULT_AUDIO_PORT),
-                                                            true,
+                                                            control_is_ipv4,
                                                         )
                                                         .await
                                                         {
@@ -1082,5 +1187,18 @@ mod tests {
     fn hex_fixed_checks_length() {
         assert!(hex_fixed::<2>("00ff").is_some());
         assert!(hex_fixed::<3>("00ff").is_none());
+    }
+
+    #[test]
+    fn audio_address_prefers_control_family() {
+        let v4: SocketAddr = "192.0.2.10:5000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::10]:5000".parse().unwrap();
+
+        assert_eq!(choose_audio_addr(vec![v6, v4], true), Some(v4));
+        assert_eq!(choose_audio_addr(vec![v4, v6], false), Some(v6));
+        // Fall back to the other family when only one is available.
+        assert_eq!(choose_audio_addr(vec![v6], true), Some(v6));
+        assert_eq!(choose_audio_addr(vec![v4], false), Some(v4));
+        assert_eq!(choose_audio_addr(vec![], false), None);
     }
 }

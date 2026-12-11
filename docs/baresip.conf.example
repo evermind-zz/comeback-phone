@@ -1,7 +1,9 @@
 # Baresip configuration snippet
+# Use [::]:4444 for a dual-stack IPv6 listener.
 ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass REPLACE_WITH_STRONG_PASSWORD
 ctrl_tcp_aead yes
+# Use :: for a dual-stack IPv6 wildcard (IPv4 peers arrive mapped).
 netaudio_listen 0.0.0.0
 netaudio_port 5000
 netaudio_tcp_port 5000

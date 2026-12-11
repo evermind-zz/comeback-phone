@@ -2,6 +2,12 @@
 
 ## 0.4.0 (unreleased)
 
+### Networking
+- IPv6 audio: resolve the audio endpoints in the family of the established
+  control connection (falling back to the other family) and keep one UDP
+  socket per family. TCP audio already supported both families; the control
+  channel and the netaudio module now do too.
+
 ### Security
 - Recordings are created with 0600 permissions, malformed control/audio frames
   are rejected instead of growing buffers, and sensitive payloads are never
