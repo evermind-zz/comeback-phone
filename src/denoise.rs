@@ -143,8 +143,9 @@ impl NoiseSuppressor {
 
     /// Reserve scratch capacity so the audio callback never reallocates.
     pub fn reserve(&mut self, samples: usize) {
-        self.in_buf.reserve(samples);
-        self.render_buf.reserve(samples);
+        // One partial 10 ms frame can be left over between callbacks.
+        self.in_buf.reserve(samples + FRAME);
+        self.render_buf.reserve(samples + FRAME);
     }
 
     /// Update which stages run. Reconfigures the engine only on change.
@@ -182,16 +183,20 @@ impl NoiseSuppressor {
         if !self.stages.echo_canceller {
             return;
         }
-        self.render_buf.extend(input.iter().copied());
-        while self.render_buf.len() >= FRAME {
-            let mut frame = [0.0f32; FRAME];
-            for s in frame.iter_mut() {
-                *s = self.render_buf.pop_front().unwrap();
+        // Feed in whole analysis frames. Extending with an arbitrarily large
+        // chunk first would grow the queue and allocate in the audio callback.
+        for chunk in input.chunks(FRAME) {
+            self.render_buf.extend(chunk.iter().copied());
+            while self.render_buf.len() >= FRAME {
+                let mut frame = [0.0f32; FRAME];
+                for s in frame.iter_mut() {
+                    *s = self.render_buf.pop_front().unwrap();
+                }
+                let src: [&[f32]; 1] = [&frame[..]];
+                let mut dest = [0.0f32; FRAME];
+                let mut dest_slices: [&mut [f32]; 1] = [&mut dest[..]];
+                let _ = self.apm.process_render_f32(&src, &mut dest_slices);
             }
-            let src: [&[f32]; 1] = [&frame[..]];
-            let mut dest = [0.0f32; FRAME];
-            let mut dest_slices: [&mut [f32]; 1] = [&mut dest[..]];
-            let _ = self.apm.process_render_f32(&src, &mut dest_slices);
         }
     }
 

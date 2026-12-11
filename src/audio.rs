@@ -22,6 +22,12 @@ const PLAYBACK_MAX_SAMPLES: usize = (AUDIO_RATE as usize) / 5;
 const QUEUE_CAPACITY: usize = 2048;
 const RECORDER_CHANNEL_CAPACITY: usize = 64;
 const RESAMPLER_SLACK: usize = 16;
+/// Upper bound for one device callback: one second of input. A broken driver
+/// must not be able to make us allocate an unbounded conversion buffer.
+const MAX_CALLBACK_SECONDS: usize = 1;
+/// Headroom for the 10 ms DSP framing plus the samples left over from the
+/// previous callback. Keeps the scratch buffers large enough without growing.
+const DSP_HEADROOM_SAMPLES: usize = FRAME_SAMPLES;
 const MIC_FRAME_CHANNEL_CAPACITY: usize = 4;
 const PCM_SCALE: f32 = 32767.0;
 const PCM_CLIP: f32 = 32768.0;
@@ -384,12 +390,15 @@ impl MicPipeline {
             + RESAMPLER_SLACK;
         let mut mono_buf = Vec::with_capacity(max_in_frames);
         let mut resampled_buf = Vec::with_capacity(max_resampled);
-        let mut cleaned_buf = Vec::with_capacity(max_resampled);
-        let mut accum = Vec::with_capacity(max_resampled + FRAME_SAMPLES);
+        // The DSP emits whole 10 ms frames, so a callback can produce up to
+        // one extra frame beyond `max_resampled`. `accum` additionally keeps
+        // less than one 20 ms frame between callbacks.
+        let mut cleaned_buf = Vec::with_capacity(max_resampled + DSP_HEADROOM_SAMPLES);
+        let mut accum = Vec::with_capacity(max_resampled + 2 * DSP_HEADROOM_SAMPLES);
         mono_buf.resize(max_in_frames, 0.0);
         resampled_buf.resize(max_resampled, 0.0);
-        cleaned_buf.resize(max_resampled, 0.0);
-        accum.resize(max_resampled + FRAME_SAMPLES, 0.0);
+        cleaned_buf.resize(max_resampled + DSP_HEADROOM_SAMPLES, 0.0);
+        accum.resize(max_resampled + 2 * DSP_HEADROOM_SAMPLES, 0.0);
         for v in [&mono_buf, &resampled_buf, &cleaned_buf, &accum] {
             lock_vec(v);
         }
@@ -398,7 +407,7 @@ impl MicPipeline {
         accum.clear();
 
         let mut denoiser = NoiseSuppressor::new();
-        denoiser.reserve(max_resampled);
+        denoiser.reserve(max_resampled + DSP_HEADROOM_SAMPLES);
         // Prime the DSP state so its internal buffers are faulted in too.
         let _ = denoiser.process(
             &[0.0f32; FRAME_SAMPLES],
@@ -493,13 +502,13 @@ impl MicPipeline {
             self.spk_rec_local.pop_front();
         }
 
-        while self.accum.len() >= FRAME_SAMPLES {
-            let mut frame = [0.0f32; FRAME_SAMPLES];
-            for (dst, src) in frame.iter_mut().zip(self.accum.drain(..FRAME_SAMPLES)) {
-                *dst = src;
-            }
+        // Emit every complete frame in one pass, then compact the scratch
+        // buffer once. Draining the front per frame would repeatedly move the
+        // remaining samples.
+        let complete = self.accum.len() / FRAME_SAMPLES * FRAME_SAMPLES;
+        for start in (0..complete).step_by(FRAME_SAMPLES) {
             let mut pcm = [0i16; FRAME_SAMPLES];
-            for (i, s) in frame.iter().enumerate() {
+            for (i, &s) in self.accum[start..start + FRAME_SAMPLES].iter().enumerate() {
                 let v = (s * PCM_SCALE).clamp(-PCM_CLIP, PCM_SCALE);
                 pcm[i] = v as i16;
             }
@@ -521,14 +530,16 @@ impl MicPipeline {
             codec::encode_pcm_to_alaw(&pcm, &mut alaw);
             let _ = self.pcma_tx.try_send(alaw);
         }
-
-        let _ = self.max_in_frames;
+        if complete > 0 {
+            self.accum.drain(..complete);
+        }
     }
 }
 
 /// Callback-owned speaker pipeline; `fill()` never allocates.
 struct SpeakerPipeline {
     out_channels: usize,
+    max_out_frames: usize,
     controls: AudioControls,
     resampler: OutputResampler,
     q: VecDeque<f32>,
@@ -536,8 +547,13 @@ struct SpeakerPipeline {
 }
 
 impl SpeakerPipeline {
-    fn new(out_rate: u32, out_channels: usize, controls: AudioControls,
-           spk_q_rx: crossbeam_channel::Receiver<Vec<f32>>) -> Self {
+    fn new(
+        out_rate: u32,
+        out_channels: usize,
+        max_out_frames: usize,
+        controls: AudioControls,
+        spk_q_rx: crossbeam_channel::Receiver<Vec<f32>>,
+    ) -> Self {
         let mut q = VecDeque::with_capacity(QUEUE_CAPACITY);
         q.extend(std::iter::repeat_n(0.0f32, QUEUE_CAPACITY));
         {
@@ -548,6 +564,7 @@ impl SpeakerPipeline {
         q.clear();
         Self {
             out_channels: out_channels.max(1),
+            max_out_frames,
             controls,
             resampler: OutputResampler::new(out_rate),
             q,
@@ -587,7 +604,8 @@ where
     f32: cpal::FromSample<T>,
 {
     let mut converted: Vec<f32> =
-        Vec::with_capacity(pipeline.max_in_frames * pipeline.in_channels + RESAMPLER_SLACK);
+        Vec::with_capacity(pipeline.max_in_frames * pipeline.in_channels);
+    lock_vec(&converted);
     let capacity = converted.capacity();
     device
         .build_input_stream::<T, _, _>(
@@ -612,9 +630,9 @@ fn build_output_stream<T>(
 where
     T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
 {
-    let mut converted: Vec<f32> = Vec::with_capacity(
-        (pipeline.out_channels * AUDIO_RATE as usize / 10) + RESAMPLER_SLACK,
-    );
+    let mut converted: Vec<f32> =
+        Vec::with_capacity(pipeline.max_out_frames * pipeline.out_channels);
+    lock_vec(&converted);
     let capacity = converted.capacity();
     device
         .build_output_stream::<T, _, _>(
@@ -686,7 +704,14 @@ pub fn start(
         cpal::SupportedBufferSize::Range { max, .. } => *max as usize,
         cpal::SupportedBufferSize::Unknown => (in_rate / 10) as usize, // 100 ms
     }
-    .max((in_rate / 50) as usize); // at least one 20 ms period
+    .max((in_rate / 50) as usize) // at least one 20 ms period
+    .min(in_rate as usize * MAX_CALLBACK_SECONDS);
+    let max_out_frames = match out_cfg.buffer_size() {
+        cpal::SupportedBufferSize::Range { max, .. } => *max as usize,
+        cpal::SupportedBufferSize::Unknown => (out_rate / 10) as usize, // 100 ms
+    }
+    .max((out_rate / 50) as usize)
+    .min(out_rate as usize * MAX_CALLBACK_SECONDS);
 
     let (pcma_tx, pcma_rx) = crossbeam_channel::bounded::<[u8; FRAME_SAMPLES]>(
         MIC_FRAME_CHANNEL_CAPACITY,
@@ -726,7 +751,13 @@ pub fn start(
         pcma_tx,
         rec_tx,
     );
-    let speaker_pipeline = SpeakerPipeline::new(out_rate, out_channels, controls.clone(), spk_q_rx);
+    let speaker_pipeline = SpeakerPipeline::new(
+        out_rate,
+        out_channels,
+        max_out_frames,
+        controls.clone(),
+        spk_q_rx,
+    );
 
     let in_stream = match in_format {
         cpal::SampleFormat::F32 => build_input_stream::<f32>(&in_dev, in_stream_cfg, mic_pipeline),

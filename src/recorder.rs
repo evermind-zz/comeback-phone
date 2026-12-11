@@ -17,6 +17,9 @@ pub type SharedRecorder = Arc<Mutex<Option<WavRecorder>>>;
 const WAV_FMT_CHUNK_SIZE: u32 = 16;
 const WAV_BITS_PER_SAMPLE: u16 = 16;
 const WAV_RIFF_OVERHEAD: u32 = 36;
+/// One 20 ms mono block at 8 kHz; the audio path writes this many samples at
+/// a time.
+const SCRATCH_SAMPLES: usize = crate::crypto::AUDIO_PAYLOAD;
 #[cfg(test)]
 const WAV_HEADER_BYTES: u32 = WAV_RIFF_OVERHEAD + 8;
 
@@ -51,6 +54,7 @@ pub struct WavRecorder {
     data_bytes: u32,
     sample_rate: u32,
     channels: u16,
+    scratch: Vec<u8>,
     error_reported: bool,
 }
 
@@ -77,24 +81,29 @@ impl WavRecorder {
             data_bytes: 0,
             sample_rate,
             channels,
+            scratch: Vec::with_capacity(SCRATCH_SAMPLES * 2),
             error_reported: false,
         })
     }
 
     /// Append interleaved i16 samples.
     pub fn write_samples(&mut self, samples: &[i16]) -> std::io::Result<()> {
-        let mut buf = Vec::with_capacity(samples.len() * 2);
+        // Reuse the scratch buffer: the recorder thread calls this for every
+        // 20 ms block, so a fresh Vec per block would be steady-state churn.
+        self.scratch.clear();
+        self.scratch.reserve(samples.len() * 2);
         for s in samples {
-            buf.extend_from_slice(&s.to_le_bytes());
+            self.scratch.extend_from_slice(&s.to_le_bytes());
         }
-        if let Err(e) = self.w.write_all(&buf) {
+        if let Err(e) = self.w.write_all(&self.scratch) {
             if !self.error_reported {
                 tracing::error!("recorder: write failed: {}", e);
                 self.error_reported = true;
             }
             return Err(e);
         }
-        self.data_bytes = self.data_bytes.saturating_add(buf.len() as u32);
+        let written = u32::try_from(self.scratch.len()).unwrap_or(u32::MAX);
+        self.data_bytes = self.data_bytes.saturating_add(written);
         Ok(())
     }
 
@@ -129,7 +138,7 @@ fn write_header<W: Write>(
 ) -> std::io::Result<()> {
     let block_align = channels * bits / 8;
     let byte_rate = sample_rate * block_align as u32;
-    let riff_size = WAV_RIFF_OVERHEAD + data_bytes;
+    let riff_size = WAV_RIFF_OVERHEAD.saturating_add(data_bytes);
 
     w.write_all(b"RIFF")?;
     w.write_all(&riff_size.to_le_bytes())?;
