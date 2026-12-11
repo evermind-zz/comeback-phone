@@ -26,6 +26,9 @@ pub const DEFAULT_AUDIO_PORT: u16 = 5000;
 
 /// Capacity of the audio frame channels between the audio and network tasks.
 pub const MIC_CHANNEL_CAPACITY: usize = 8;
+/// Capacity of the playback channel. Eight 20 ms frames bound the latency to
+/// about 160 ms instead of letting a stalled consumer accumulate a backlog.
+pub const SPEAKER_CHANNEL_CAPACITY: usize = 8;
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct CtrlMessage {

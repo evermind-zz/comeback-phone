@@ -60,6 +60,26 @@ impl SettingsDraft {
         config.mic_device = self.mic_device.clone();
         config.spk_device = self.spk_device.clone();
     }
+
+    /// Compare the draft with the live state without cloning either side.
+    pub fn matches_state(&self, st: &AppState) -> bool {
+        self.server_host == st.config.server_host
+            && self.tcp_port == st.config.tcp_port
+            && self.password == st.password
+            && self.audio_transport == st.config.audio_transport
+            && self.ctrl_tcp_aead == st.config.ctrl_tcp_aead
+            && self.auto_connect == st.config.auto_connect
+            && self.record_mix == st.config.record_mix
+            && self.stop_record_on_hangup == st.config.stop_record_on_hangup
+            && self.mic_device == st.config.mic_device
+            && self.spk_device == st.config.spk_device
+    }
+}
+
+impl Drop for SettingsDraft {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 struct RecordStarted {
@@ -253,7 +273,9 @@ impl ComeBackPhoneApp {
         if !self.persist_enabled {
             return;
         }
-        self.pending_persist = Some((config, password));
+        if let Some((_, mut old_password)) = self.pending_persist.replace((config, password)) {
+            old_password.zeroize();
+        }
     }
 
     fn process_pending_persist(&mut self) {
@@ -273,8 +295,9 @@ impl ComeBackPhoneApp {
         };
         let state = self.state.clone();
         self.persist_task = Some(self.rt.spawn(async move {
+            let password = zeroize::Zeroizing::new(password);
             let result = tokio::task::spawn_blocking(move || {
-                persist_config_and_password(&config, &password)
+                persist_config_and_password(&config, password.as_str())
             })
             .await;
             let message = match result {
@@ -297,7 +320,8 @@ impl ComeBackPhoneApp {
         let Some((config, password)) = self.pending_persist.take() else {
             return;
         };
-        if let Err(e) = persist_config_and_password(&config, &password) {
+        let password = zeroize::Zeroizing::new(password);
+        if let Err(e) = persist_config_and_password(&config, password.as_str()) {
             let mut st = self.rt.block_on(self.state.lock());
             st.log(e);
         }
@@ -428,18 +452,11 @@ impl ComeBackPhoneApp {
                         if finished.clear_persisted {
                             st.config.record_enabled = false;
                         }
-                        if finished.mix_bytes > 0 {
-                            st.log(format!(
-                                "recording stopped (mix {:.1}s)",
-                                finished.mix_bytes as f64 / AUDIO_BYTES_PER_SEC
-                            ));
-                        } else {
-                            st.log(format!(
-                                "recording stopped (spk {:.1}s, mic {:.1}s)",
-                                finished.spk_bytes as f64 / AUDIO_BYTES_PER_SEC,
-                                finished.mic_bytes as f64 / AUDIO_BYTES_PER_SEC
-                            ));
-                        }
+                        st.log(recording_stopped_message(
+                            finished.spk_bytes,
+                            finished.mic_bytes,
+                            finished.mix_bytes,
+                        ));
                         finished
                             .clear_persisted
                             .then(|| (st.config.clone(), st.password.clone()))
@@ -582,21 +599,29 @@ impl ComeBackPhoneApp {
                     st.config.record_enabled = false;
                     let _ = st.config.save();
                 }
-                if finished.mix_bytes > 0 {
-                    st.log(format!(
-                        "recording stopped (mix {:.1}s)",
-                        finished.mix_bytes as f64 / AUDIO_BYTES_PER_SEC
-                    ));
-                } else {
-                    st.log(format!(
-                        "recording stopped (spk {:.1}s, mic {:.1}s)",
-                        finished.spk_bytes as f64 / AUDIO_BYTES_PER_SEC,
-                        finished.mic_bytes as f64 / AUDIO_BYTES_PER_SEC
-                    ));
-                }
+                st.log(recording_stopped_message(
+                    finished.spk_bytes,
+                    finished.mic_bytes,
+                    finished.mix_bytes,
+                ));
             }
             self.record_stop_pending = false;
         }
+    }
+}
+
+fn recording_stopped_message(spk_bytes: u32, mic_bytes: u32, mix_bytes: u32) -> String {
+    if mix_bytes > 0 {
+        format!(
+            "recording stopped (mix {:.1}s)",
+            mix_bytes as f64 / AUDIO_BYTES_PER_SEC
+        )
+    } else {
+        format!(
+            "recording stopped (spk {:.1}s, mic {:.1}s)",
+            spk_bytes as f64 / AUDIO_BYTES_PER_SEC,
+            mic_bytes as f64 / AUDIO_BYTES_PER_SEC
+        )
     }
 }
 

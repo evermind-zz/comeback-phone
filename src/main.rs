@@ -1,14 +1,16 @@
-use comeback_phone::audio::{AudioControls, AUDIO_BYTES_PER_SEC, AUDIO_RATE};
+use comeback_phone::audio::{AudioControls, AUDIO_BYTES_PER_SEC, AUDIO_RATE, FRAME_SAMPLES};
 use comeback_phone::audio_devices;
 use comeback_phone::config::{AppConfig, AudioTransport};
 use comeback_phone::control::{ControlCmd, ControlEvent};
 use comeback_phone::network;
+use comeback_phone::protocol::{MIC_CHANNEL_CAPACITY, SPEAKER_CHANNEL_CAPACITY};
 use comeback_phone::state::AppState;
 use comeback_phone::timefmt::LOG_TIMESTAMP_FORMAT;
 use clap::Parser;
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 const WINDOW_WIDTH: f32 = 420.0;
 const WINDOW_HEIGHT: f32 = 740.0;
@@ -110,9 +112,46 @@ struct Cli {
     run_secs: Option<u64>,
 }
 
+struct NetworkRuntime {
+    rt: tokio::runtime::Runtime,
+    cmd_tx: Sender<ControlCmd>,
+    event_rx: Receiver<ControlEvent>,
+    mic_tx: mpsc::Sender<[u8; FRAME_SAMPLES]>,
+    spk_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Create the shared state and the network runtime used by both front ends.
+fn start_network(state: Arc<tokio::sync::Mutex<AppState>>) -> NetworkRuntime {
+    let (cmd_tx, cmd_rx) = unbounded();
+    let (event_tx, event_rx) = unbounded();
+    let (mic_tx, mic_rx) = mpsc::channel(MIC_CHANNEL_CAPACITY);
+    let (spk_tx, spk_rx) = mpsc::channel(SPEAKER_CHANNEL_CAPACITY);
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.spawn(network::run(cmd_rx, event_tx, mic_rx, spk_tx, state));
+
+    NetworkRuntime {
+        rt,
+        cmd_tx,
+        event_rx,
+        mic_tx,
+        spk_rx,
+    }
+}
+
+/// Load the persisted state and apply the optional headless password
+/// override without leaving the old copy in memory.
+fn load_state(config: AppConfig) -> AppState {
+    let mut state = AppState::new(config);
+    if let Ok(password) = std::env::var("BARESIP_PASSWORD") {
+        state.password.zeroize();
+        state.password = password;
+    }
+    state
+}
+
 fn main() {
     let cli = Cli::parse();
-
     if cli.list_devices {
         println!("Input devices (microphones):");
         for d in audio_devices::input_devices() {
@@ -200,19 +239,14 @@ fn main() {
 
 fn run_gui(config: AppConfig) {
     use comeback_phone::app::ComeBackPhoneApp;
-    let mut state_inner = AppState::new(config.clone());
-    if let Ok(pw) = std::env::var("BARESIP_PASSWORD") {
-        state_inner.password = pw;
-    }
-    let state = Arc::new(tokio::sync::Mutex::new(state_inner));
-    let (cmd_tx, cmd_rx) = unbounded();
-    let (event_tx, event_rx) = unbounded();
-    let (mic_tx, mic_rx) = mpsc::channel(64);
-    let (spk_tx, spk_rx) = mpsc::channel(64);
-
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let state_clone = state.clone();
-    rt.spawn(network::run(cmd_rx, event_tx, mic_rx, spk_tx, state_clone));
+    let state = Arc::new(tokio::sync::Mutex::new(load_state(config)));
+    let NetworkRuntime {
+        rt,
+        cmd_tx,
+        event_rx,
+        mic_tx,
+        spk_rx,
+    } = start_network(state.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -224,6 +258,7 @@ fn run_gui(config: AppConfig) {
 
     let app = ComeBackPhoneApp::new(cmd_tx, event_rx, mic_tx, spk_rx, state, rt.handle().clone());
     let _ = eframe::run_native("ComeBack Phone", options, Box::new(|_cc| Ok(Box::new(app))));
+    drop(rt);
 }
 
 fn make_recorder(
@@ -256,6 +291,20 @@ fn print_status_snapshot(state: &Arc<tokio::sync::Mutex<AppState>>) {
     }
 }
 
+/// Apply one network event to the shared state and print the same lines in
+/// both headless loops.
+fn handle_event(state: &Arc<tokio::sync::Mutex<AppState>>, ev: &ControlEvent) {
+    state.blocking_lock().apply_event(ev);
+    match ev {
+        ControlEvent::Log(message) => println!("  log: {message}"),
+        ControlEvent::Session(_) => println!("  [audio session negotiated]"),
+        ControlEvent::Levels(_, _) => {}
+        ControlEvent::ConnStatus(_) | ControlEvent::CallStatus(_) => {
+            print_status_snapshot(state);
+        }
+    }
+}
+
 fn maybe_auto_dial(
     state: &Arc<tokio::sync::Mutex<AppState>>,
     cmd_tx: &crossbeam_channel::Sender<ControlCmd>,
@@ -282,10 +331,7 @@ fn run_headless(
     run_secs: Option<u64>,
 ) {
 
-    let mut state_inner = AppState::new(config.clone());
-    if let Ok(pw) = std::env::var("BARESIP_PASSWORD") {
-        state_inner.password = pw;
-    }
+    let state_inner = load_state(config);
     let auto_connect = state_inner.config.auto_connect;
     let mute = state_inner.mute.clone();
     let mic_vol = state_inner.config.mic_volume;
@@ -299,13 +345,13 @@ fn run_headless(
     let silence_gate = state_inner.config.silence_gate;
 
     let state = Arc::new(tokio::sync::Mutex::new(state_inner));
-    let (cmd_tx, cmd_rx) = unbounded();
-    let (event_tx, event_rx) = unbounded();
-    let (mic_tx, mic_rx) = mpsc::channel(64);
-    let (spk_tx, spk_rx) = mpsc::channel(64);
-
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.spawn(network::run(cmd_rx, event_tx, mic_rx, spk_tx, state.clone()));
+    let NetworkRuntime {
+        rt,
+        cmd_tx,
+        event_rx,
+        mic_tx,
+        spk_rx,
+    } = start_network(state.clone());
 
     let controls = AudioControls::new(mute.clone(), mic_vol, spk_vol)
         .with_noise_cancel(noise_cancel, noise_strength)
@@ -382,29 +428,12 @@ fn run_headless(
 
     // Keep the shared state in sync with events. The network task gates mic
     // streaming on AppState::in_call(), so headless mode must update it too.
-    let apply_event = |state: &Arc<tokio::sync::Mutex<AppState>>, ev: &ControlEvent| {
-        state.blocking_lock().apply_event(ev);
-    };
-
-    let handle_event = |ev: &ControlEvent| {
-        match ev {
-            ControlEvent::Log(message) => println!("  log: {message}"),
-            ControlEvent::Session(_) => println!("  [audio session negotiated]"),
-            ControlEvent::Incoming(caller) => println!("  [incoming from {caller}]"),
-            ControlEvent::Levels(_, _) => {}
-            ControlEvent::ConnStatus(_) | ControlEvent::CallStatus(_) => {
-                print_status_snapshot(&state);
-            }
-        }
-    };
-
     if let Some(secs) = run_secs {
         println!("headless: timed run for {}s", secs);
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(secs) {
             while let Ok(ev) = event_rx.try_recv() {
-                apply_event(&state, &ev);
-                handle_event(&ev);
+                handle_event(&state, &ev);
                 if let Some(number) = &auto_dial {
                     maybe_auto_dial(&state, &cmd_tx, number, &mut dial_sent);
                 }
@@ -437,25 +466,7 @@ fn run_headless(
             let mut dial_sent = false;
             let auto_dial = auto_dial.clone();
             while let Ok(ev) = event_rx.recv() {
-                apply_event(&state_printer, &ev);
-                match &ev {
-                    ControlEvent::Log(message) => {
-                        println!("  log: {message}");
-                        continue;
-                    }
-                    ControlEvent::Session(_) => {
-                        println!("  [audio session negotiated]");
-                        continue;
-                    }
-                    ControlEvent::Incoming(caller) => {
-                        println!("  [incoming from {caller}]");
-                        continue;
-                    }
-                    ControlEvent::Levels(_, _) => continue,
-                    ControlEvent::ConnStatus(_) | ControlEvent::CallStatus(_) => {
-                        print_status_snapshot(&state_printer);
-                    }
-                }
+                handle_event(&state_printer, &ev);
                 if let Some(number) = &auto_dial {
                     maybe_auto_dial(&state_printer, &tx_events, number, &mut dial_sent);
                 }

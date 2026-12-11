@@ -22,7 +22,6 @@ pub enum ControlCmd {
 pub enum ControlEvent {
     ConnStatus(ConnStatus),
     CallStatus(CallStatus),
-    Incoming(String),
     Session(SessionInfo),
     Log(String),
     /// VU levels (mic, spk)

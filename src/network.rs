@@ -734,19 +734,13 @@ pub async fn run(
                         let (cmd_tx_sess, mut cmd_rx_sess) = mpsc::channel::<ControlCmd>(CMD_CHANNEL_CAPACITY);
 
                         // Request audio session
-                        let req = CtrlMessage {
-                            command: cmd::GET_AUDIO_SESSION.into(),
-                            ..Default::default()
-                        };
+                        let req = CtrlMessage::new(cmd::GET_AUDIO_SESSION);
                         let _ = send_ctrl(&mut wr, &crypto, &req).await;
                         tracing::debug!("net: get_audio_session sent");
 
                         // Resynchronise call state (in case a call is already active,
                         // e.g. when the dialer reconnects mid-call).
-                        let state_req = CtrlMessage {
-                            command: cmd::GET_CALL_STATE.into(),
-                            ..Default::default()
-                        };
+                        let state_req = CtrlMessage::new(cmd::GET_CALL_STATE);
                         let _ = send_ctrl(&mut wr, &crypto, &state_req).await;
                         tracing::debug!("net: get_call_state sent");
 

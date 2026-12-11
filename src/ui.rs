@@ -4,6 +4,7 @@ use crate::control::ControlCmd;
 use crate::protocol::{TCP_PORT_MAX, TCP_PORT_MIN};
 use crate::state::{AppState, CallStatus, ConnStatus, KeypadMode};
 use egui::Color32;
+use zeroize::Zeroize;
 
 const COLOR_ERROR: Color32 = Color32::from_rgb(210, 70, 70);
 const COLOR_OK: Color32 = Color32::from_rgb(60, 200, 90);
@@ -106,10 +107,13 @@ fn status_lines(st: &AppState) -> (String, String, Color32, Color32) {
     use ConnStatus as N;
 
     let endpoint = format!("{}:{}", st.config.server_host, st.config.tcp_port);
-    let connection = match st.conn_status {
+    let (connection, connection_color) = match st.conn_status {
         N::Disconnected => (format!("Disconnected · {endpoint}"), Color32::GRAY),
         N::Connecting => (format!("Connecting · {endpoint}"), Color32::YELLOW),
-        N::AuthFailed => (format!("Authentication failed · {endpoint}"), COLOR_ERROR),
+        N::AuthFailed => (
+            format!("Authentication failed · {endpoint}"),
+            COLOR_ERROR,
+        ),
         N::Connected => {
             let encryption = if st.config.ctrl_tcp_aead {
                 " · encrypted"
@@ -128,40 +132,33 @@ fn status_lines(st: &AppState) -> (String, String, Color32, Color32) {
 
     let duration = st.call_duration_secs().map(format_duration);
 
-    let call = match &st.call_status {
-        C::Ready => "Ready".to_string(),
-        C::Outgoing => "Calling…".to_string(),
-        C::Connecting => "Ringing…".to_string(),
-        C::Incoming(who) if who.is_empty() => "Incoming call".to_string(),
-        C::Incoming(who) => format!("Incoming from {who}"),
-        C::Connected => match duration {
-            Some(duration) => format!("In call · {duration}"),
-            None => "In call".to_string(),
-        },
-        C::OnHold => match duration {
-            Some(duration) => format!("On hold · {duration}"),
-            None => "On hold".to_string(),
-        },
-        C::Ended => "Call ended".to_string(),
-        C::Error(error) => format!("Error: {error}"),
+    let (call, call_color) = match &st.call_status {
+        C::Ready => ("Ready".to_string(), Color32::GRAY),
+        C::Outgoing => ("Calling…".to_string(), Color32::YELLOW),
+        C::Connecting => ("Ringing…".to_string(), Color32::YELLOW),
+        C::Incoming(who) if who.is_empty() => {
+            ("Incoming call".to_string(), COLOR_INCOMING)
+        }
+        C::Incoming(who) => (format!("Incoming from {who}"), COLOR_INCOMING),
+        C::Connected => (
+            match duration {
+                Some(duration) => format!("In call · {duration}"),
+                None => "In call".to_string(),
+            },
+            COLOR_OK,
+        ),
+        C::OnHold => (
+            match duration {
+                Some(duration) => format!("On hold · {duration}"),
+                None => "On hold".to_string(),
+            },
+            COLOR_WARNING,
+        ),
+        C::Ended => ("Call ended".to_string(), Color32::GRAY),
+        C::Error(error) => (format!("Error: {error}"), COLOR_ERROR),
     };
 
-    let connection_color = match st.conn_status {
-        N::Disconnected => Color32::GRAY,
-        N::Connecting => Color32::YELLOW,
-        N::AuthFailed => COLOR_ERROR,
-        N::Connected => COLOR_OK,
-    };
-    let call_color = match &st.call_status {
-        C::Ready | C::Ended => Color32::GRAY,
-        C::Outgoing | C::Connecting => Color32::YELLOW,
-        C::Incoming(_) => COLOR_INCOMING,
-        C::Connected => COLOR_OK,
-        C::OnHold => COLOR_WARNING,
-        C::Error(_) => COLOR_ERROR,
-    };
-
-    (connection.0, call, connection_color, call_color)
+    (connection, call, connection_color, call_color)
 }
 
 fn level_meter(ui: &mut egui::Ui, fraction: f32, color: Color32) {
@@ -331,15 +328,6 @@ fn keypad_key(
     enabled && response.clicked()
 }
 
-fn noise_level_label(strength: f32) -> &'static str {
-    match strength.clamp(0.0, 1.0) {
-        s if s < 0.2 => "Low",
-        s if s < 0.45 => "Moderate",
-        s if s < 0.75 => "High",
-        _ => "Very high",
-    }
-}
-
 fn should_auto_open_connection_section(previous: Option<ConnStatus>, current: ConnStatus) -> bool {
     match current {
         ConnStatus::AuthFailed => previous != Some(ConnStatus::AuthFailed),
@@ -371,8 +359,10 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
         if app.settings_draft.is_none() {
             app.settings_draft = Some(crate::app::SettingsDraft::from_state(&st));
         }
-        let settings_draft = app.settings_draft.as_ref().unwrap().clone();
-        let settings_dirty = settings_draft != crate::app::SettingsDraft::from_state(&st);
+        let settings_dirty = app
+            .settings_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.matches_state(&st));
         let audio_running = st.audio_running || app.audio_handles.is_some() || app.audio_start_pending();
 
         let previous_conn_status = app.last_conn_status.replace(st.conn_status);
@@ -740,7 +730,7 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                         }
                         ui.label(format!(
                             "{} ({:.0}%)",
-                            noise_level_label(st.config.noise_strength),
+                            crate::denoise::noise_level_label(st.config.noise_strength),
                             st.config.noise_strength * 100.0
                         ));
                     });
@@ -908,6 +898,7 @@ pub fn draw(app: &mut ComeBackPhoneApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(settings_dirty, egui::Button::new("Save settings")).clicked() {
                         draft.apply_to(&mut st.config);
+                        st.password.zeroize();
                         st.password = draft.password.clone();
                         persist_requested = true;
                     }

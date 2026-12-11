@@ -260,12 +260,37 @@ impl Default for NoiseSuppressor {
     }
 }
 
+/// Noise-suppression strength thresholds shared by the DSP and the UI label.
+const NOISE_LOW_MAX: f32 = 0.2;
+const NOISE_MODERATE_MAX: f32 = 0.45;
+const NOISE_HIGH_MAX: f32 = 0.75;
+
+/// Map the UI slider to a coarse level index (0..=3).
+fn noise_level_index(strength: f32) -> u8 {
+    match strength.clamp(0.0, 1.0) {
+        s if s < NOISE_LOW_MAX => 0,
+        s if s < NOISE_MODERATE_MAX => 1,
+        s if s < NOISE_HIGH_MAX => 2,
+        _ => 3,
+    }
+}
+
+/// Human-readable label for the current strength, used by the UI.
+pub fn noise_level_label(strength: f32) -> &'static str {
+    match noise_level_index(strength) {
+        0 => "Low",
+        1 => "Moderate",
+        2 => "High",
+        _ => "Very high",
+    }
+}
+
 /// Map the UI strength slider to one of WebRTC's four suppression levels.
 fn level_from_strength(strength: f32) -> NoiseSuppressionLevel {
-    match strength.clamp(0.0, 1.0) {
-        s if s < 0.2 => NoiseSuppressionLevel::Low,
-        s if s < 0.45 => NoiseSuppressionLevel::Moderate,
-        s if s < 0.75 => NoiseSuppressionLevel::High,
+    match noise_level_index(strength) {
+        0 => NoiseSuppressionLevel::Low,
+        1 => NoiseSuppressionLevel::Moderate,
+        2 => NoiseSuppressionLevel::High,
         _ => NoiseSuppressionLevel::VeryHigh,
     }
 }
