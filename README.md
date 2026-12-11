@@ -34,6 +34,10 @@ Baresip project or its authors in any way or form.
    published on the
    [releases page](https://github.com/evermind-zz/comeback-phone/releases).
 
+   Running Freetz-NG on your FRITZ!Box and want Baresip as an external
+   package? See the
+   [Freetz-NG package guide](freetz-ng-external/README-freetz-ng-package.sh.md).
+
 2. **Configure Baresip.** Add these lines to the config (and keep the
    password strong):
 
