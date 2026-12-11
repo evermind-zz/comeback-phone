@@ -2,22 +2,40 @@
 
 A native cross-platform VoIP dialer: a Rust desktop/headless client that drives
 a Baresip fork over an encrypted TCP control channel and exchanges G.711 A-law
-voice over an encrypted UDP or TCP audio channel. Baresip remains the SIP user
-agent; the dialer handles remote control, audio transport, recording, and DSP
+voice over encrypted UDP or TCP audio. Baresip remains the SIP user agent;
+ComeBack-Phone handles remote control, audio transport, recording and DSP
 (noise suppression, echo cancellation, AGC, silence gate). Control and audio
 work over IPv4 and IPv6.
 
-This is the user guide. For the protocol, build, deployment and CI details see
-[`SPEC.md`](SPEC.md); the original requirements brief is
-[`phone-trap-spec.md`](phone-trap-spec.md).
+The most important feature is resilience: you can close ComeBack-Phone and
+reconnect later without ending the ongoing call. On flaky networks the dialer
+automatically re-establishes the control and audio link while Baresip keeps
+the SIP call alive. Put simply, ComeBack-Phone is a remote frontend for
+Baresip.
+
+This is the user guide. See [`SPEC.md`](SPEC.md) for protocol, build,
+deployment and CI details, and [`phone-trap-spec.md`](phone-trap-spec.md) for
+the original requirements.
+
+ComeBack-Phone is an independent project and is not affiliated with the
+Baresip project or its authors in any way or form.
 
 ## Quick start
 
-1. Install the Baresip fork from
-   [evermind-zz/baresip](https://github.com/evermind-zz/baresip) with the
-   `ctrl_tcp` and `netaudio` modules, or use a prebuilt
-   [ComeBack-Phone release](https://github.com/evermind-zz/comeback-phone/releases).
-2. Add this to the Baresip config (and keep the password strong):
+> A VPN is strongly recommended when connecting from a remote location.
+
+### Baresip
+
+1. **Install the fork.** Get
+   [evermind-zz/baresip](https://github.com/evermind-zz/baresip) and install
+   it on an embedded device such as a FRITZ!Box, or wherever you want to run
+   it. It provides the modified `ctrl_tcp` module and the custom `netaudio`
+   audio transport. Prebuilt Baresip tarballs and ComeBack-Phone packages are
+   published on the
+   [releases page](https://github.com/evermind-zz/comeback-phone/releases).
+
+2. **Configure Baresip.** Add these lines to the config (and keep the
+   password strong):
 
    ```text
    ctrl_tcp_listen 0.0.0.0:4444
@@ -31,14 +49,45 @@ This is the user guide. For the protocol, build, deployment and CI details see
    Keep `netaudio_port` outside the Baresip RTP range. Set
    `netaudio_tcp_port` to `0` or remove it to disable TCP audio; TCP and UDP
    share the port number safely.
-3. Start Baresip.
-4. Start ComeBack-Phone and open **Connection & settings**. Set the server
-   host, control port and password, choose the microphone/speaker, and click
-   **Save settings** then **Connect**. Auto-connect can do this on startup.
-5. Dial a number with the keypad or keyboard, or answer an incoming call.
 
-The password is stored in the OS keyring when available. If the keyring is
-unavailable, a user-readable-only fallback file is used.
+   #### IPv6
+
+   For IPv6, use dual-stack listeners on Baresip:
+
+   ```text
+   ctrl_tcp_listen [::]:4444
+   netaudio_listen ::
+   ```
+
+   Then use an IPv6 address (`server_host = "::1"`) or a hostname with an
+   AAAA record in the dialer. The client resolves the audio endpoint in the
+   family of the established control connection and falls back to the other
+   family only when needed. The defaults above remain IPv4-only; the wire
+   protocol is unchanged.
+
+3. **Configure your SIP provider.** Set up the SIP account Baresip should
+   use, for example a FRITZ!Box account or whichever provider you use.
+
+4. **Start Baresip.** Use the bundled `baresip.sh` or whichever way may be
+   convenient.
+
+### ComeBack-Phone
+
+1. **Install ComeBack-Phone.** Download a package from the
+   [releases page](https://github.com/evermind-zz/comeback-phone/releases).
+   Packages are available for Windows, macOS and Linux; Linux is the only
+   platform I've tested so far.
+
+2. **Connect it.** Start ComeBack-Phone and open **Connection & settings**.
+   Set the server host, control port, and password, choose the microphone and
+   speaker, then click **Save settings** and **Connect**. Auto-connect can do
+   this on startup.
+
+   The password is stored in the OS keyring when available. If the keyring is
+   unavailable, a user-readable-only fallback file is used.
+
+3. **Make a call.** Dial a number with the keypad or keyboard, or answer an
+   incoming call.
 
 ## Ports and encryption
 
@@ -50,21 +99,6 @@ unavailable, a user-readable-only fallback file is used.
 
 Both sides must agree on `ctrl_tcp_aead`. Use the VPN and a long password;
 a captured handshake can be used for offline guessing if the password is weak.
-
-## IPv6
-
-Use dual-stack listeners on Baresip:
-
-```text
-ctrl_tcp_listen [::]:4444
-netaudio_listen ::
-```
-
-Then use an IPv6 address (`server_host = "::1"`) or a hostname with an AAAA
-record in the dialer. The client resolves the audio endpoint in the family of
-the established control connection and falls back to the other family only
-when needed. The defaults above remain IPv4-only; the wire protocol is
-unchanged.
 
 ## Audio processing
 
