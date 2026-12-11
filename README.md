@@ -1,6 +1,6 @@
 # ComeBack-Phone
 
-A native cross-platform VoIP dialer: a Rust desktop/headless client (`comeback-phone/`) that drives a Baresip fork over an encrypted TCP control channel and exchanges G.711 A-law voice over an encrypted UDP channel. Baresip remains the SIP user agent; the dialer handles remote control, audio transport, recording, and DSP (noise suppression, echo cancellation, AGC, silence gate).
+A native cross-platform VoIP dialer: a Rust desktop/headless client (`comeback-phone/`) that drives a Baresip fork over an encrypted TCP control channel and exchanges G.711 A-law voice over an encrypted UDP channel. Baresip remains the SIP user agent; the dialer handles remote control, audio transport, recording, and DSP (noise suppression, echo cancellation, AGC, silence gate). Control and audio work over IPv4 and IPv6.
 
 The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.com/evermind-zz/baresip)): a password-gated `ctrl_tcp` module and a `netaudio` module that replaces the local sound card with the encrypted UDP/TCP transport (ChaCha20-Poly1305).
 
@@ -8,8 +8,8 @@ The Baresip side lives in a separate fork ([evermind-zz/baresip](https://github.
 
 | Channel | Protocol & Port | Encryption | Notes |
 |---|---|---|---|
-| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable) | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | X25519 handshake, then password `auth` inside the encrypted channel. VPN still recommended. See "Unified AEAD framing" below. |
-| **ComeBack-Phone ↔ Baresip audio** | UDP or TCP on port `5000` (configurable) | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the X25519 bootstrap secret, never sent over the wire. Header is AAD; sequence numbers prevent replay (128-packet window on UDP, strictly increasing on TCP). Select via `audio_transport` (`udp`/`tcp`); TCP and UDP port namespaces are independent, so both share the same port number. TCP carries `[len:2 BE]`-prefixed frames with `TCP_NODELAY` and small buffers. |
+| **ComeBack-Phone ↔ Baresip control** | TCP `4444` (configurable), IPv4 or IPv6 | **ChaCha20-Poly1305 AEAD** when `ctrl_tcp_aead yes` (default: plaintext netstring) | X25519 handshake, then password `auth` inside the encrypted channel. VPN still recommended. See "Unified AEAD framing" below. |
+| **ComeBack-Phone ↔ Baresip audio** | UDP or TCP on port `5000` (configurable), IPv4 or IPv6 | **ChaCha20-Poly1305 AEAD** | 20 ms PCMA (G.711 A-law, 8 kHz mono, 160 B). Keys derived from the X25519 bootstrap secret, never sent over the wire. Header is AAD; sequence numbers prevent replay (128-packet window on UDP, strictly increasing on TCP). Select via `audio_transport` (`udp`/`tcp`); TCP and UDP port namespaces are independent, so both share the same port number. TCP carries `[len:2 BE]`-prefixed frames with `TCP_NODELAY` and small buffers. The audio address family follows the control connection. |
 | **Baresip ↔ SIP PBX/Provider** | SIP (UDP/TCP `5060`) + RTP | Depends on PBX (unencrypted UDP/RTP by default on LAN) | Handled directly by Baresip; `netaudio_port` must stay outside Baresip's RTP port range. |
 
 ### Control message example
@@ -74,9 +74,11 @@ Setup — both sides must agree:
 - Legacy plaintext mode remains available by leaving the option disabled on both
   sides. During migration the two ends must be switched together.
 
-The Baresip implementation lives in `modules/ctrl_tcp/ctrl_tcp.c` and
-`modules/netaudio/netaudio.c`; the shared C constants/helpers are in
-`include/crypto_frame.h`, and the Rust equivalents in `comeback-phone/src/crypto.rs`.
+The Baresip implementation lives in `modules/ctrl_tcp/ctrl_tcp.c` (hooks) and
+`modules/ctrl_tcp/comeback_phone/` (auth, audio bridge, wire helpers); the
+netaudio module is in `modules/netaudio/netaudio.c`. Shared C
+constants/helpers are in `include/crypto_frame.h`, and the Rust equivalents in
+`comeback-phone/src/crypto.rs`.
 
 ## Build (client)
 
@@ -91,9 +93,14 @@ cargo test
 ## Baresip configuration example
 
 ```
+# IPv4-only (default):
 ctrl_tcp_listen 0.0.0.0:4444
+# Or dual-stack IPv6 (also accepts IPv4-mapped clients):
+# ctrl_tcp_listen [::]:4444
 ctrl_tcp_pass <strong-password>
 netaudio_listen 0.0.0.0
+# Or dual-stack IPv6:
+# netaudio_listen ::
 netaudio_port 5000
 netaudio_tcp_port 5000
 netaudio_session_grace_sec 30
@@ -103,6 +110,14 @@ Ensure `netaudio_port` is outside the Baresip RTP port range. `netaudio_tcp_port
 shares the same port number (TCP and UDP namespaces are independent); 0 or
 unset disables TCP audio. The dialer selects the transport via
 `audio_transport` and falls back to UDP when the server offers no TCP port.
+
+### IPv6
+
+Set `ctrl_tcp_listen [::]:4444` and `netaudio_listen ::` on Baresip, then use an
+IPv6 address (`server_host = "::1"`) or a hostname with an AAAA record in the
+dialer. The client resolves the audio endpoint in the same family as the
+established control connection and falls back to the other family only when
+needed. The wire protocol is unchanged; `0.0.0.0` keeps IPv4-only listeners.
 
 ## Deployment (embedded)
 
@@ -114,8 +129,8 @@ unset disables TCP audio. The dialer selects the transport via
 
 ## Firewall
 
-- TCP 4444 (control) — VPN interface only.
-- TCP+UDP 5000 (audio; both transports share the port number) — VPN interface only.
+- TCP 4444 (control) — VPN interface only, IPv4 and/or IPv6.
+- TCP+UDP 5000 (audio; both transports share the port number) — VPN interface only, IPv4 and/or IPv6.
 - Preserve existing Docker chains; do not flush.
 
 ## Audio processing
@@ -179,7 +194,7 @@ Every baresip tarball is named `baresip-<commit>-<target>-<variant>.tar.gz` and 
 
 - Rust client: compiles and unit tests pass on Linux (audio backend verified via ALSA).
 - Headless integration tests: `cargo test --test integration_headless` runs protocol, crypto, and TCP auth/session flow tests without a display or audio device.
-- C server: compiles against libsodium on Linux; integrated and tested against actual Baresip (auth + session negotiation).
+- C server: compiles against libsodium on Linux; integrated and tested against actual Baresip (auth + session negotiation, IPv4 and IPv6 loopback/dual-stack listeners).
 - Cross-platform (Windows/macOS): not built in this environment.
 
 ## Headless testing

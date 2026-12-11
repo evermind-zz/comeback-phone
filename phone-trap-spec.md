@@ -39,7 +39,8 @@ The following decisions are final and must not be changed without a technical re
 | Area | Decision |
 |---|---|
 | Simultaneous clients | Exactly one authenticated client initially |
-| Network access | VPN only |
+| Network access | VPN only (IPv4/IPv6) |
+| Address families | IPv4 and IPv6; dual-stack listeners where available |
 | Alternative transport security | TLS for TCP if operation without VPN is required |
 | UDP audio security | Authenticated encryption using individual session keys |
 | Audio codec | G.711 A-law (PCMA) |
@@ -47,7 +48,7 @@ The following decisions are final and must not be changed without a technical re
 | Audio channels | Mono |
 | Audio frame duration | 20 ms |
 | Audio payload size | 160 samples / 160 bytes per packet |
-| Audio transport | Dedicated UDP port, separate from the Baresip RTP port range |
+| Audio transport | Dedicated UDP port (optional TCP fallback), separate from the Baresip RTP port range; IPv4/IPv6 |
 | Password storage | Native operating system credential store |
 | Control connection loss | Preserve the SIP call during a configurable grace period |
 | Reconnection | Automatic TCP reauthentication and negotiation of a new audio session |
@@ -82,6 +83,9 @@ Add the following configuration parameters:
 
 - `ctrl_tcp_listen`
 - `ctrl_tcp_pass`
+
+`ctrl_tcp_listen` takes `address:port`; the default `0.0.0.0:4444` is IPv4-only,
+while `[::]:4444` is a dual-stack IPv6 listener.
 
 ### Authentication protocol
 
@@ -147,7 +151,11 @@ Add:
 - `netaudio_port`
 - `netaudio_session_grace_sec`
 
-The UDP listener must use a dedicated port outside the configured Baresip RTP port range.
+`netaudio_listen` is address-only (`0.0.0.0` or `::`) because the ports are
+configured separately. `::` binds a dual-stack IPv6 wildcard with an IPv4
+fallback; `0.0.0.0` remains IPv4-only. The UDP listener must use a dedicated
+port outside the configured Baresip RTP port range. TCP audio is an optional
+fallback (`netaudio_tcp_port`; 0 or unset disables it) on the same port number.
 
 Do not rely on:
 - Static token prefixes.
@@ -807,11 +815,16 @@ The server services must only be reachable through the intended network interfac
 Requirements:
 
 - TCP control port configurable, default `4444`.
-- UDP audio port configurable.
+- UDP audio port configurable (optional TCP fallback on the same number).
 - UDP audio port outside the actual Baresip RTP port range.
 - IPv4 support.
 - IPv6 support.
 - VPN-only access by default.
+
+IPv6 is implemented with dual-stack wildcard listeners (`[::]` for control,
+`::` for audio). The dialer resolves the audio endpoint in the family of the
+authenticated control connection and falls back to the other family only when
+needed; the wire protocol is unchanged.
 
 If the setup includes a Linux relay, Docker host, or custom firewall scripts, inspect the existing firewall architecture before proposing changes.
 

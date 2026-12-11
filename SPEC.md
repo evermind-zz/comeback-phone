@@ -13,7 +13,8 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 | Area | Decision |
 |---|---|
 | Simultaneous clients | Exactly one authenticated client initially |
-| Network access | VPN only |
+| Network access | VPN only (IPv4/IPv6) |
+| Address families | IPv4 and IPv6; dual-stack listeners optional |
 | Alternative transport security | TLS for TCP if no VPN |
 | UDP audio security | Authenticated encryption with per-session keys |
 | Audio codec | G.711 A-law (PCMA) |
@@ -21,7 +22,7 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 | Channels | Mono |
 | Frame duration | 20 ms |
 | Audio payload | 160 samples / 160 bytes per packet |
-| Audio transport | Dedicated UDP port, separate from Baresip RTP range |
+| Audio transport | Dedicated UDP/TCP port, separate from Baresip RTP range; IPv4/IPv6 |
 | Password storage | Native OS credential store (client); restricted file (server) |
 | Control loss | Preserve SIP call during configurable grace period |
 | Reconnection | Automatic TCP reauth + new audio session |
@@ -36,8 +37,8 @@ Baresip remains the SIP User Agent. Rust client handles remote control + audio t
 - Response: `{"response":true,"ok":bool,"data":"...","token":"..."}`
 - No commands/events before auth.
 - Invalid creds → connection closed.
-- Config: `ctrl_tcp_listen` (default 0.0.0.0:4444), `ctrl_tcp_pass`,
-  `ctrl_tcp_aead`.
+- Config: `ctrl_tcp_listen` (default `0.0.0.0:4444`; use `[::]:4444`
+  for a dual-stack IPv6 listener), `ctrl_tcp_pass`, `ctrl_tcp_aead`.
 - Commands: dial, answer, hangup, hold, resume, get_status, get_audio_session, auth.
 - Events: call incoming/outgoing/connected/ended/on_hold, audio_session.
 
@@ -56,6 +57,10 @@ TCP audio port (0 when TCP audio is disabled on the server):
 ```
 (Legacy plaintext mode instead returns `session_key_tx`/`session_key_rx` as
 hex; both ends must use the same mode.)
+
+The audio address family follows the authenticated control connection; the
+dialer resolves the audio host once per session and prefers that family. No
+address is carried in the control protocol.
 
 ## 5. Audio Packet Format (UDP datagram or TCP frame payload)
 
@@ -91,6 +96,7 @@ hex; both ends must use the same mode.)
 
 Config:
 ```
+# IPv4-only defaults; use [::]:4444 and :: for dual-stack IPv6.
 ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass   <password>
 netaudio_listen 0.0.0.0
@@ -98,6 +104,9 @@ netaudio_port   5000
 netaudio_tcp_port 5000
 netaudio_session_grace_sec 30
 ```
+
+`netaudio_listen` is address-only (`0.0.0.0` or `::`); the ports are configured
+separately. A `::` wildcard uses a dual-stack IPv6 socket with an IPv4 fallback.
 
 ## 8. Rust Client
 
@@ -128,13 +137,14 @@ Server: build Baresip with ctrl_tcp + netaudio modules; install libsodium; confi
 
 ## 11. Firewall
 
-- TCP 4444 (control) — VPN only.
-- UDP 5000 (audio) — VPN only.
+- TCP 4444 (control) — VPN only, IPv4 and/or IPv6.
+- UDP/TCP 5000 (audio) — VPN only, IPv4 and/or IPv6.
 - Preserve existing Docker chains.
 
 ## 12. Maturity Status
 
 - Rust client: compiled + unit-tested + headless integration-tested on Linux.
-- C server: compiled + integration-tested (auth/session) on Linux; audio round-trip not tested.
+- C server: compiled + integration-tested (auth/session) on Linux; IPv6
+  loopback/dual-stack listeners tested; audio round-trip not tested.
 - Cross-platform (Windows/macOS): not built.
 - Embedded hardware: not tested.
