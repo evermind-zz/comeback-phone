@@ -9,11 +9,25 @@
 - Dedicated security review follow-ups: headless mode updates the shared call
   state (voice was never transmitted headless), and the audio streams accept
   every common device sample format.
+- Final audit hardening: the 128-packet replay window handles 64-bit sequence
+  gaps without 32-bit truncation, peer URIs are length-bounded, decrypted
+  control JSON and AUTH password copies are wiped after use, and the server
+  plaintext control buffer is zeroized after parsing.
+- The fork now advertises the TCP audio port that netaudio actually listens
+  on, and TCP audio reads have a bounded frame deadline so an unauthenticated
+  pending connection cannot stall the receive path.
 
 ### Performance
 - Audio callbacks allocate nothing after warm-up: device buffers, DSP scratch
   and queues are sized once, page-locked and reused, including the sonora
-  buffers.
+  buffers. The input conversion and DSP buffers now carry explicit headroom
+  for the device maximum callback size and partial analysis frames.
+- Audio endpoints are resolved once per session (host name or IP), playback
+  queues drop deterministically when full instead of blocking the network
+  receive task, and the microphone send path uses an atomic call flag instead
+  of taking the UI state lock at 50 Hz.
+- Recording writes reuse a preallocated byte buffer, and the control/audio
+  wire encoding helpers are shared instead of duplicated across the fork.
 
 ## 0.3.0
 
